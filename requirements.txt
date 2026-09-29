@@ -1,0 +1,3 @@
+# Core tools are pure standard library.
+# Only PNG plotting needs matplotlib (already installed in .venv/):
+matplotlib>=3.8

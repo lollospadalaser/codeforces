@@ -1,0 +1,172 @@
+"""Codeforces API client with disk cache and polite rate limiting.
+
+Only public endpoints; every response cached under ./cache/<method>__<params>.json.
+Finished-contest data (standings / ratingChanges / status) is cached forever;
+user data has a TTL. One live request at a time, >=0.4s apart.
+"""
+import json
+import os
+import re
+import time
+import urllib.parse
+import urllib.request
+
+BASE = 'https://codeforces.com/api/'
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CACHE_DIR = os.path.join(HERE, 'cache')
+_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) cf-virtual-rating-tool/1.0'
+_last_call = [0.0]
+
+
+class ApiError(Exception):
+    pass
+
+
+def _cache_path(key):
+    safe = re.sub(r'[^A-Za-z0-9._=-]+', '_', key)[:180]
+    return os.path.join(CACHE_DIR, safe + '.json')
+
+
+def _call(method, params=None, cache_key=None, ttl=None):
+    """ttl: None = cache forever; seconds otherwise. Returns parsed JSON dict
+    (including {'status': 'FAILED', ...} bodies, which are cached as markers)."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    key = cache_key or (method + '__' + '_'.join(
+        f'{k}={v}' for k, v in sorted((params or {}).items())))
+    path = _cache_path(key)
+    if os.path.exists(path):
+        age = time.time() - os.path.getmtime(path)
+        if ttl is None or age < ttl:
+            with open(path) as fh:
+                return json.load(fh)
+    url = BASE + method + ('?' + urllib.parse.urlencode(params) if params else '')
+    last_err = None
+    for attempt in range(3):
+        wait = 0.4 - (time.time() - _last_call[0])
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': _UA})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = json.loads(resp.read().decode('utf-8'))
+            _last_call[0] = time.time()
+            with open(path, 'w') as fh:
+                json.dump(body, fh)
+            if body.get('status') == 'FAILED':
+                return body  # cached as a marker; callers interpret
+            return body
+        except urllib.error.HTTPError as exc:
+            _last_call[0] = time.time()
+            if 400 <= exc.code < 500 and exc.code != 429:
+                raise ApiError(f'API call failed: {method} {params}: HTTP {exc.code}')
+            last_err = exc
+            time.sleep(1.5 * (attempt + 1))
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+            _last_call[0] = time.time()
+            time.sleep(1.5 * (attempt + 1))
+    raise ApiError(f'API call failed: {method} {params}: {last_err}')
+
+
+def user_info(handle, ttl=900):
+    r = _call('user.info', {'handles': handle}, ttl=ttl)
+    if r.get('status') != 'OK':
+        raise ApiError(r.get('comment', 'user.info failed'))
+    return r['result'][0]
+
+
+def user_rating(handle, ttl=900):
+    r = _call('user.rating', {'handle': handle}, ttl=ttl)
+    return r.get('result') or []
+
+
+def user_status(handle, count=10000, ttl=600, from_=1):
+    params = {'handle': handle, 'count': count}
+    if from_ and from_ > 1:
+        params['from'] = from_
+    r = _call('user.status', params, ttl=ttl)
+    return r.get('result') or []
+
+
+def problemset_problems(ttl=24 * 3600):
+    """problemset.problems result: {'problems': [...], 'problemStatistics': [...]}."""
+    r = _call('problemset.problems', {}, ttl=ttl)
+    if r.get('status') != 'OK':
+        return None
+    return r.get('result') or {}
+
+
+def virtual_contests(handle, ttl=600):
+    """Contests where the user has VIRTUAL submissions, with the virtual run
+    start (creation time of the first submission minus its relative time):
+    [{'contestId', 'start_ts', 'n_subs'}], sorted by start."""
+    subs = user_status(handle, ttl=ttl)
+    groups = {}
+    for s in subs:
+        if (s.get('author') or {}).get('participantType') == 'VIRTUAL':
+            groups.setdefault(s['contestId'], []).append(s)
+    out = []
+    for cid, ss in groups.items():
+        ss.sort(key=lambda s: s['creationTimeSeconds'])
+        out.append({'contestId': cid,
+                    'start_ts': ss[0]['creationTimeSeconds'] - ss[0]['relativeTimeSeconds'],
+                    'n_subs': len(ss)})
+    out.sort(key=lambda g: g['start_ts'])
+    return out
+
+
+def contest_list():
+    r = _call('contest.list', {}, ttl=24 * 3600)
+    return r.get('result') or []
+
+
+def contest_meta(cid):
+    """dict with name/type/startTimeSeconds/phase/... or None."""
+    cid = int(cid)
+    for c in contest_list():
+        if c['id'] == cid:
+            return c
+    try:
+        r = _call('contest.list', {'gym': 'true'}, ttl=24 * 3600)
+        for c in (r.get('result') or []):
+            if c['id'] == cid:
+                return c
+    except ApiError:
+        pass
+    return None
+
+
+def contest_standings(cid):
+    """Bare standings call (the API rejects extra params for non-gym)."""
+    try:
+        r = _call('contest.standings', {'contestId': int(cid)})
+    except ApiError:
+        return None
+    if r.get('status') != 'OK':
+        return None
+    return r['result']
+
+
+def rating_changes(cid):
+    """List of rating-change entries, or None if the contest is unrated/unknown."""
+    try:
+        r = _call('contest.ratingChanges', {'contestId': int(cid)})
+    except ApiError:
+        return None
+    if r.get('status') != 'OK':
+        return None
+    return r.get('result') or []
+
+
+def contest_status(cid, handle=None):
+    """All submissions of a contest (or just one handle's). Works for gym too."""
+    params = {'contestId': int(cid)}
+    if handle:
+        params['handle'] = handle
+    try:
+        r = _call('contest.status', params)
+    except ApiError:
+        return None
+    if r.get('status') != 'OK':
+        return None
+    return r.get('result') or []

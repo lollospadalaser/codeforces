@@ -1,0 +1,181 @@
+# Codeforces virtual-contest rating predictor
+
+Predict the rating change (and "performance") you would get for your **virtual
+contest** participations, using the **official Codeforces rating algorithm**,
+validated against real rating data.
+
+Three programs:
+
+| file | what it does |
+|------|--------------|
+| `predict.py CONTEST_ID` | single virtual contest: performance + rating change (official formula, calibrated) |
+| `virtual_history.py --since DATE` | all virtual contests since a date: performance series **and** simulated rating trajectory, CSV + plots |
+| `suggest_problems.py --since DATE` | unsolved problems from the rounds you virtually participated in, sorted by difficulty up to base rating + 400 |
+| `verify.py` | validates the algorithm implementation against official `contest.ratingChanges` data |
+
+Everything is cached under `cache/` (safe to delete), outputs go to `out/`.
+
+## Quick start
+
+```bash
+cd ~/Desktop/Programmi/codeforces
+.venv/bin/python predict.py 2241                 # latest Div.3 virtual
+.venv/bin/python virtual_history.py --since 2024-01-01
+.venv/bin/python suggest_problems.py --since 2024-01-01
+.venv/bin/python verify.py                       # algorithm vs official data
+```
+
+The core library is pure standard library; only the PNG plots need
+`matplotlib` (already installed in `.venv/`). The dependency-free HTML report
+(`out/history.html`) works without it.
+
+## How it works
+
+### The algorithm (the implemented formula)
+
+Faithful reimplementation of the published rating system:
+
+* source: [blog/entry/20762](https://codeforces.com/blog/entry/20762) (Open
+  Codeforces Rating System, updated Oct 2015) + the official recalculation
+  code ([submission 13861109](https://codeforces.com/contest/1/submission/13861109))
+  + the April-2016 self-exclusion bugfix (blog/entry/44214);
+* exact semantics replicated, including Java integer arithmetic:
+  * `seed_i = 1 + Σ_j P(j beats i)`, `P(a,b) = 1/(1+10^((r_b−r_a)/400))`
+  * tie ranks are transformed to the *last member* of each tie run
+    (`[1,2,2,2,5] → [1,4,4,4,5]`; tail block → n)
+  * `m_i = sqrt(rank_i × seed_i)`; `need_i` = integer binary search in [1,8000]
+    for the rating whose seed (own term excluded) equals `m_i`
+  * `delta_i = trunc((need_i − r_i)/2)` (Java int division)
+  * global correction `inc1 = trunc(−Σdelta/n) − 1`
+  * top-group correction `inc2 = min(max(trunc(−Σδ_topk/k), −10), 0)`,
+    `k = min(4·round(√n), n)`, top by pre-contest rating
+
+### The prediction: official formula + calibration
+
+Your virtual result (solved/penalty or score) is extracted from
+`contest.status` (virtual rows never appear in standings), placed at the
+would-be rank inside the official field, and the pipeline above is run. The
+"performance" is the *zero-move rating*: the rating at which the final change
+would be ~0 — exactly what you asked for.
+
+Because the public API hides the *internal* ratings that Codeforces uses in
+the calculation (see below), the simulation is **calibrated each run against
+real participants who scored the same as you in that same contest**: their
+true changes are known, so the residual bias of the model at your exact score
+level is measured (typically a few points) and applied. The same-score
+calibration is what makes the prediction essentially platform-consistent at
+your level.
+
+### Per-user state (incremental re-runs)
+
+Every computed contest is cached in `out/users/<handle>.json` together with
+everything needed to redraw the outputs (result, would-be place, calibrated
+performance, and a `needRating(r)` lookup table that makes the rating-chain
+step O(1)). A re-run therefore only computes contests it has not seen yet and
+then just rebuilds the table/CSV/plots — running the same command twice takes
+seconds the second time. New virtuals are detected via `user.status`
+(`--refresh` re-reads your account data immediately, `--force` recomputes
+every contest; deleting the state file starts from scratch).
+
+### Problem suggestions
+
+`suggest_problems.py` looks at every round you participated in **virtually**
+since a date (detected from the `VIRTUAL` marker on your submissions, the same
+enumeration as `virtual_history.py`), takes the round's full problem list
+(standings API — difficulty ratings included; gym rounds have no accessible
+problem list and contribute nothing), drops every problem you have ever
+solved (an OK verdict anywhere in your whole submission history counts,
+including outside virtual contests), and prints the rest sorted by
+difficulty, easiest first, up to `base + 400` by default — where *base* is
+the final rating of the virtual-history simulation (the rating-change chain;
+run `virtual_history.py` first to build/refresh it — `--start` overrides the
+chain start; without a state the internal rating is used with a note;
+`--rating` overrides everything). Adjust the window with `--threshold`, add a
+floor with `--min`. A clickable CSV lands in `out/suggested_problems.csv`.
+
+### The internal-rating discovery (important for accuracy)
+
+Since June 2020 ([blog/entry/77890](https://codeforces.com/blog/entry/77890)),
+new accounts have a **displayed** rating that *lags behind* the **internal**
+rating used by the calculation:
+
+* everyone starts internally at **1400**;
+* the display shows 0 after registration and only catches up through fixed
+  promotions paid at the end of each of your first six rated contests:
+  **500, 350, 250, 150, 100, 50** (total 1400).
+
+So `internal = displayed + pending`, with pending = `{0 contests: 1400,
+1: 900, 2: 550, 3: 300, 4: 150, 5: 50, 6+: 0}`, and the *displayed* change in
+a round = internal change + that round's promotion.
+
+For **your account** (`lollospadalaser`): displayed 453, 1 rated contest →
+**internal 1353**. If you compete rated right now, the displayed change you'd
+see includes the **+350** promotion of your second rated contest. All tools
+use the internal rating by default (`--rating` overrides).
+
+The public API does not expose internal ratings for other users, which is
+exactly why method B needs its calibration step; for accounts with ≥6 rated
+contests display = internal and everything is exact.
+
+### Data caveats (honest list)
+
+* **Unrated/gym/mirror contests** (your ICPC team virtuals and mirrors): the
+  platform never computed ratings for them — no rating change can exist; they
+  are listed in the report but excluded from the series.
+* **2026-era standings are a partial view**: the bare `contest.standings` API
+  for current rounds returns ~60-75% of the rated field (some view subset,
+  densely re-ranked). The would-be rank is therefore interpolated from
+  (subset position → official rank) pairs; this adds a few rank points of
+  uncertainty (rank ⇒ ~1-2 rating points when the field is large).
+* **Skipped participants**: if a competitor's submissions get skipped
+  (cheating verdicts) after rating publication, their published rank row no
+  longer matches the rank used in the calculation. Rare; affects no more than
+  a handful of participants, but it can nudge the field-wide corrections.
+* **±1 wiggle**: for about 2.5% of participants the integer binary search
+  lands one step different from the platform (floating-point boundary
+  effects); this is invisible at the level of your own prediction.
+
+## Measured accuracy (verified on this machine)
+
+Reproduction of official `contest.ratingChanges` with `verify.py`:
+
+| contest | field size | exact |
+|---|---|---|
+| 1229 (Div.1, 2019) | 658 | **100.0%** |
+| 1151 (Div.2, 2019) | 4735 | **100.0%** |
+| 908 (Good Bye 2017) | 6691 | **100.0%** |
+| 1119 (Global Round 2, 2019) | 4753 | **100.0%** |
+| 1305 (Ozon Tech 2020) | 7420 | **100.0%** |
+| 1749 (Edu, 2022) | 12530 | −3..−6 for established users; −20..−25 for accounts with <6 rated contests left uncorrected* |
+| 2266 (Div.3, 2026) | 20851 | −1..−7 for established users* |
+
+\* the modern-era residual is the internal-vs-displayed rating gap: using the
+same-score calibration (method B) removes the bias at the level that matters
+for the prediction. `verify.py --deep 1749` shows the effect of correcting a
+sample (bias −20 → ±10 with only 41/12530 participants corrected).
+
+On the newest contest (2241), three independent estimates of the performance
+of the same virtual result **agreed within 7 points**: the calibrated
+simulation = 1481, an independent regression over all 116 real same-score
+participants = 1475, and a direct score-match cross-check = 1474.
+
+Typical envelope: **±10-20 rating points** for both performance and rating
+change on modern contests; better on older ones.
+
+## Outputs of `virtual_history.py`
+
+* printed table + `out/virtual_history.csv` + `out/virtual_history.json`
+* `out/history_performance.png` — zero-move performance per contest (the
+  "performance mode")
+* `out/history_rating.png` — simulated rating trajectory (the "rating-change
+  mode": starting rating defaults to the first contest's performance,
+  `--start N` overrides; each next rating = previous + simulated change)
+* `out/history.html` — dependency-free report with both charts
+
+## Credits
+
+* MikeMirzayanov — [Open Codeforces Rating System](https://codeforces.com/blog/entry/20762)
+  and the official recalculation code (submission 13861109)
+* QAQrz/Codeforces-Rating-System, meooow25/carrot, farbodsz/cf-rating-calc —
+  cross-checked open-source ports of the same algorithm
+* blog/entry/77890 — the 2020 new-account rating scheme
