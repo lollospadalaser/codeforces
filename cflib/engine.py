@@ -8,9 +8,13 @@ from . import matching, rating
 
 
 class Sim:
-    def __init__(self, rc, place, self_rating, field_add=0.0):
-        self.rows = rating.internals_from_ratingchanges(rc, field_add)
-        self.rows.append({'handle': '__self__', 'rank': place, 'internal': self_rating})
+    def __init__(self, rc, place, self_rating, field_add=0.0, rows=None, overrides=None):
+        if rows is None:
+            rows = rating.internals_from_ratingchanges(rc, field_add, overrides)
+        else:
+            rows = list(rows)
+        rows.append({'handle': '__self__', 'rank': place, 'internal': self_rating})
+        self.rows = rows
         self.ctx = rating.build_ctx(self.rows)
         self.deltas, self.info = rating._pipeline(self.rows, self.ctx)
         self.place = place

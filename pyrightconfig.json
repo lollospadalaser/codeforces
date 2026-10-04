@@ -1,0 +1,7 @@
+{
+  "exclude": [
+    "cache",
+    "out",
+    ".venv"
+  ]
+}

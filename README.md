@@ -11,6 +11,8 @@ Three programs:
 | `predict.py CONTEST_ID` | single virtual contest: performance + rating change (official formula, calibrated) |
 | `virtual_history.py --since DATE` | all virtual contests since a date: performance series **and** simulated rating trajectory, CSV + plots |
 | `suggest_problems.py --since DATE` | unsolved problems from the rounds you virtually participated in, sorted by difficulty up to base rating + 400 |
+| `fetch_internals.py --user H --since DATE` | one-time k-history backfill that switches contests to **exact** internal ratings (hours for whole fields, resumable, cached forever) |
+| `exact_check.py --contest ID --fetch` | validates the exact field of a contest against every participant's real rating change |
 | `verify.py` | validates the algorithm implementation against official `contest.ratingChanges` data |
 
 Everything is cached under `cache/` (safe to delete), outputs go to `out/`.
@@ -92,6 +94,50 @@ run `virtual_history.py` first to build/refresh it — `--start` overrides the
 chain start; without a state the internal rating is used with a note;
 `--rating` overrides everything). Adjust the window with `--threshold`, add a
 floor with `--min`. A clickable CSV lands in `out/suggested_problems.csv`.
+
+### Exact mode: true internal ratings
+
+The official calculation runs on internal ratings (displayed + pending upgrade
+while an account is inside its first 6 rated contests). `--exact` reconstructs
+them via one cached `user.rating` call per handle (see `cflib/internals.py`),
+upgrades all numbers to the exact calculation, and prints the fast-vs-exact
+difference. See `RESEARCH_hidden_layer.md` for the known modern-era residual
+(the last few points of difference vs the official 2025/2026 numbers, under
+investigation, with all of the evidence and ruled-out hypotheses collected
+there).
+
+The default (fast) calculation reconstructs sub-1400 accounts' internal
+ratings with a heuristic and corrects the residual bias with the same-score
+calibration. The exact mode removes the guesswork: the internal rating of
+every participant is recovered exactly from their rated-contest count k
+(`internal = displayed + PENDING[min(k,6)]`, blog/entry/77890), which is one
+`user.rating` call per handle — tens of thousands of handles for whole
+Div.2/Div.3 fields, so hours per contest at the polite rate, but every
+response is cached permanently and one fetch serves every contest containing
+that handle. Later rounds only ever refetch accounts still inside their first
+6 rated contests: for everyone else the count can only grow past the cap, so
+their internal = displayed is fixed forever. Fetches are checkpointed
+(resumable; Ctrl-C is safe) and the k-tables live in `cache/k_<id>.json`.
+
+**The flow** (what the tools do): run normally first — you immediately get
+the fast rating/plots. Then:
+
+```bash
+.venv/bin/python fetch_internals.py --user lollospadalaser --since 2024-01-01
+# or per contest, chunked: fetch_internals.py --contest 2241 --limit 5000
+.venv/bin/python virtual_history.py --since 2024-01-01 --exact   # fetch + upgrade + diff in one go
+```
+
+When a contest's k-table completes, every tool switches that contest to the
+exact field **automatically** on the next run (`predict.py` even recomputes
+cached results for you; `--force` does it immediately). `virtual_history.py
+--exact` redraws the plots with the exact values (the fast curve stays as a
+dashed overlay) and prints the per-contest and final-rating difference.
+`predict.py --deep-field` is the same machinery as an explicit flag: it
+fetches the whole field of one contest on the spot and uses it (resumable).
+`exact_check.py --contest ID --fetch` then proves the whole stack: it
+compares every participant's real internal change against the simulation and
+prints the exact-match percentage.
 
 ### The internal-rating discovery (important for accuracy)
 

@@ -22,7 +22,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cflib import rating, state  # noqa: E402
+from cflib import deepfield, internals, rating, state  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUTDIR = os.path.join(HERE, 'out')
@@ -42,22 +42,51 @@ def main():
                     help='max same-score participants sampled for calibration')
     ap.add_argument('--refresh', action='store_true',
                     help='ignore cached user data and recompute this contest')
+    ap.add_argument('--deep-field', action='store_true',
+                    help='use exact internal ratings for the whole field '
+                         '(one-time build per contest, cached in out/deep_field/)')
     ap.add_argument('--json', action='store_true')
     args = ap.parse_args()
 
     cid = args.contest_id
+    deep = None
+    if args.deep_field:
+        deep = deepfield.build(cid, os.path.join(HERE, 'out'))
     st_path = state.state_path(OUTDIR, args.handle)
     st = state.load_state(st_path)
-    rec = st['rows'].get(str(cid))
+    rec = None if args.deep_field else st['rows'].get(str(cid))
     fresh = False
     if rec is None or args.refresh:
+        # A complete deep field IS the exact field: the same-score calibration
+        # (a fix for the approximate field) retires, matching the auto-upgrade
+        # exact path. Partial (sampled) deep fields keep it.
+        deep_complete = bool(deep) and not deep.get('unresolved') \
+            and bool(deep.get('candidates'))
+        do_cal = (not args.no_calibrate) and not deep_complete
         rec = state.compute_record(cid, args.handle, field_add=args.field_add,
-                                   do_calibrate=not args.no_calibrate,
-                                   max_cal=args.max_cal)
-        st['rows'][str(cid)] = rec
-        st['handle'] = args.handle
-        state.save_state(st_path, st)
+                                   do_calibrate=do_cal,
+                                   max_cal=args.max_cal,
+                                   overrides=(deep or {}).get('overrides'))
+        if not args.deep_field:
+            st['rows'][str(cid)] = rec
+            st['handle'] = args.handle
+            state.save_state(st_path, st)
         fresh = True
+    # auto-upgrade: if the k-table of this contest has since been completed
+    # (fetch_internals.py / predict --deep-field / virtual_history --exact),
+    # recompute with the exact field without being asked
+    if (rec is not None and not args.deep_field and rec.get('graded')
+            and rec.get('place') is not None
+            and (rec.get('exact') or {}).get('state') != 'complete'):
+        ready, _, _ = internals.exact_ready(cid)
+        if ready:
+            rec = state.compute_record(cid, args.handle, field_add=args.field_add,
+                                       do_calibrate=not args.no_calibrate,
+                                       max_cal=args.max_cal)
+            st['rows'][str(cid)] = rec
+            st['handle'] = args.handle
+            state.save_state(st_path, st)
+            fresh = True
 
     name = rec.get('name', f'contest {cid}')
     if not rec.get('graded'):
@@ -91,6 +120,7 @@ def main():
         'internal_rating': internal, 'display_rating': display,
         'rated_contests': k, 'rating_source': how, 'cached': not fresh,
         'record': {kk: vv for kk, vv in rec.items() if kk != 'need_lut'},
+        'deep_field': bool(deep),
         'prediction': {
             'performance': perf, 'performance_raw': perf_raw,
             'delta_at_internal': delta_cal, 'delta_raw': raw_delta,
@@ -116,6 +146,12 @@ def main():
         print(f"would-be place       : #{int(round(rec['place']))} among rated participants "
               f"({rec['place_method']}; standings coverage {rec['coverage']:.0%})")
     print(f"rating used          : {internal:.0f} (displayed {display}, {k} rated contest(s); {how})")
+    if deep:
+        n_c = deep.get('candidates', 0)
+        n_o = len(deep.get('overrides') or {})
+        state_s = 'complete' if n_o >= n_c else f'{n_c - n_o} still heuristic'
+        print(f"field                : exact internals for {n_o}/{n_c} accounts "
+              f"(deep field; {state_s})")
     print()
     print("OFFICIAL-FORMULA PREDICTION:")
     print(f"  performance (rating with ~0 change) : {perf}"
@@ -123,6 +159,25 @@ def main():
     print(f"  rating change at {internal:.0f}            : {delta_cal:+d}"
           + (f"   [raw {raw_delta:+d}]" if delta_cal != raw_delta else "")
           + f"   (inc1={rec['inc1']}, inc2={rec['inc2']})")
+    ex = rec.get('exact') or {}
+    if ex.get('state') == 'complete':
+        v = ex.get('validation') or {}
+        vtxt = ''
+        if v:
+            med = v.get('median') or 0
+            vtxt = (f"; validation on {v['n']} participants: {v['exact_pct']}% exact, "
+                    f"{v['within1_pct']}% within +-1, median {med:+.0f}")
+        print(f"  field                : exact internal ratings "
+              f"({ex['n_participants']} participants resolved{vtxt})")
+        f_ = rec.get('fast')
+        if f_:
+            d_fast = state.delta_from_record(rec, internal, source='fast')
+            dtxt = (f" | delta {d_fast:+d} -> {delta_cal:+d}") if d_fast is not None else ''
+            print(f"  approx -> exact      : perf {f_['performance']} -> {perf}{dtxt}")
+    elif ex.get('state') == 'partial':
+        print(f"  field                : approx for now (exact k-fetch at "
+              f"{ex['resolved']}/{ex['n_participants']}; run fetch_internals.py "
+              f"--contest {cid} to continue)")
     if rec.get('cal_n'):
         print(f"  calibration          : {rec['offset']:+.0f} pts from {rec['cal_n']} same-score "
               f"participants (median; p10 {rec['cal_p10']:+d} .. p90 {rec['cal_p90']:+d})")

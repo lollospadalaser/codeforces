@@ -80,6 +80,39 @@ def user_rating(handle, ttl=900):
     return r.get('result') or []
 
 
+def user_rating_cached(handle, require_fresh_after=None):
+    """Rating history under the k-history cache key. A cached history is
+    complete for any contest whose rating update happened before the fetch,
+    so it is reused while that holds. When the contest being processed is
+    newer than the cached copy (require_fresh_after), the copy is refetched
+    ONLY if it could still be inside the promotion window: fewer than 6 rated
+    contests. With >= 6 entries the answer can never change for a later round
+    (counts only grow, and PENDING caps at 6 -> internal = displayed), so the
+    old copy is reused. Returns None when the API reports the handle as
+    unknown/deleted (callers treat that as unresolvable)."""
+    key = 'khist__' + handle.lower()
+    ttl = None
+    if require_fresh_after is not None:
+        try:
+            path = _cache_path(key)
+            if os.path.getmtime(path) < require_fresh_after:
+                try:
+                    with open(path) as fh:
+                        cached = json.load(fh)
+                    hist = cached.get('result') or []
+                    if len(hist) >= 6:
+                        return hist  # established account: same answer forever
+                except Exception:
+                    pass
+                ttl = 0
+        except OSError:
+            pass
+    r = _call('user.rating', {'handle': handle}, cache_key=key, ttl=ttl)
+    if r.get('status') == 'FAILED':
+        return None
+    return r.get('result') or []
+
+
 def user_status(handle, count=10000, ttl=600, from_=1):
     params = {'handle': handle, 'count': count}
     if from_ and from_ > 1:

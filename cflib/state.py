@@ -9,10 +9,11 @@ contests and then rebuild the plots).
 """
 import json
 import os
+import time
 
-from . import api, engine, rating, scores
+from . import api, engine, internals, rating, scores
 
-STATE_VERSION = 2
+STATE_VERSION = 3
 LUT_MAX = 8000
 
 
@@ -34,7 +35,8 @@ def load_state(path):
     try:
         with open(path) as fh:
             st = json.load(fh)
-        if st.get('version') == STATE_VERSION and isinstance(st.get('rows'), dict):
+        if st.get('version') in (2, 3) and isinstance(st.get('rows'), dict):
+            st['version'] = STATE_VERSION  # v2 rows are forward-compatible
             return st
     except Exception:
         pass
@@ -49,7 +51,8 @@ def save_state(path, st):
     os.replace(tmp, path)
 
 
-def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120):
+def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
+                   overrides=None):
     """Full computation for one contest -> record dict (JSON-friendly)."""
     meta = api.contest_meta(cid) or {}
     rc = api.rating_changes(cid)
@@ -82,7 +85,7 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120):
     rec['coverage'] = round(cov, 4)
     if place is None:
         return rec
-    sim = engine.Sim(rc, place, 1500.0, field_add=field_add)
+    sim = engine.Sim(rc, place, 1500.0, field_add=field_add, overrides=overrides)
     cal = None
     offset = 0.0
     if do_calibrate:
@@ -103,22 +106,70 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120):
         rec['cal_p10'] = cal['p10']
         rec['cal_p90'] = cal['p90']
     rec['need_lut'] = [sim.need(r) for r in range(0, LUT_MAX + 1)]
+
+    # exact pass: with a complete k-table the field is rebuilt with true
+    # internal ratings (2020 scheme undone); the approximation is kept under
+    # rec['fast'] so both calculations can be displayed side by side. Skipped
+    # when the caller supplied explicit `overrides` (deep-field mode already
+    # hands us an exact field).
+    t = internals.load_ktable(cid)
+    if overrides is None and rc and t.get('update_ts') is not None:
+        if internals.ktable_complete(rc, t):
+            rows, unresolved = internals.exact_rows(rc, t, field_add)
+            ex_sim = engine.Sim(rc, place, 1500.0, field_add=field_add, rows=rows)
+            samples = internals.validation_samples(rc, t, field_add)
+            val = ex_sim.calibrate(samples) if samples else None
+            rec['fast'] = {
+                'performance': rec['performance'],
+                'performance_raw': rec['performance_raw'],
+                'inc1': rec['inc1'], 'inc2': rec['inc2'], 'offset': offset,
+                'need_lut': rec['need_lut'],
+                'cal_median': rec.get('cal_median'), 'cal_n': rec.get('cal_n'),
+            }
+            rec['performance'] = ex_sim.zero_move(0.0)
+            rec['performance_raw'] = rec['performance']
+            rec['performance_need'] = ex_sim.need(1500.0)
+            rec['inc1'] = ex_sim.info['inc1']
+            rec['inc2'] = ex_sim.info['inc2']
+            rec['offset'] = 0.0
+            for key in ('cal_median', 'cal_n', 'cal_p10', 'cal_p90'):
+                rec.pop(key, None)
+            rec['need_lut'] = [ex_sim.need(r) for r in range(0, LUT_MAX + 1)]
+            vstats = None
+            if val and val.get('values'):
+                vals = val['values']
+                vstats = {
+                    'n': val['n'],
+                    'exact_pct': round(100.0 * sum(1 for v in vals if v == 0) / len(vals), 2),
+                    'within1_pct': round(100.0 * sum(1 for v in vals if abs(v) <= 1) / len(vals), 2),
+                    'median': val['median'],
+                }
+            rec['exact'] = {'state': 'complete', 'unresolved': unresolved,
+                            'n_participants': len(rc), 'validation': vstats,
+                            'fetched_at': time.time()}
+        else:
+            resolved = sum(1 for e in rc if internals.resolve_k(e, t) is not None)
+            rec['exact'] = {'state': 'partial', 'resolved': resolved,
+                            'n_participants': len(rc)}
     return rec
 
 
-def delta_from_record(rec, r):
+def delta_from_record(rec, r, source=None):
     """The simulated rating change for this contest if the user's internal
-    rating going in were r (exactly mirrors engine.Sim.delta_at)."""
-    lut = rec.get('need_lut')
-    if not lut or rec.get('inc1') is None:
+    rating going in were r (exactly mirrors engine.Sim.delta_at).
+    source=None -> canonical fields (exact when available); 'fast' -> the
+    approximation kept under rec['fast']."""
+    base = rec if source is None else (rec.get(source) or {})
+    lut = base.get('need_lut')
+    if not lut or base.get('inc1') is None:
         return None
     ri = int(round(r))
     need = lut[max(1, min(LUT_MAX, ri))]
-    return (rating.trunc_div(need - ri, 2) + rec['inc1'] + rec['inc2']
-            + int(round(rec.get('offset') or 0.0)))
+    return (rating.trunc_div(need - ri, 2) + base['inc1'] + base['inc2']
+            + int(round(base.get('offset') or 0.0)))
 
 
-def chain(rows, start=None):
+def chain(rows, start=None, source=None):
     """Simulated rating career over the given records in date order: each
     contest's change is computed at the running rating (via delta_from_record).
     Returns (start, chain_rows); chain_rows have delta_sim/rating_before/
@@ -133,7 +184,7 @@ def chain(rows, start=None):
           else max(0.0, chain_rows[0]['performance']))
     cursor = st
     for r in chain_rows:
-        r['delta_sim'] = delta_from_record(r, cursor)
+        r['delta_sim'] = delta_from_record(r, cursor, source=source)
         r['rating_before'] = cursor
         cursor += r['delta_sim']
         r['rating_after'] = cursor

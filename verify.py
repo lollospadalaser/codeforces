@@ -56,18 +56,28 @@ def run_plain(cid, field_add=0.0):
     pred = lm_predict(entries, deltas)
     exact = 0
     diffs = {}
+    errs = []
     for e in entries:
         d = pred[e['handle']] - e['newRating']
         diffs[d] = diffs.get(d, 0) + 1
+        errs.append(d)
         if d == 0:
             exact += 1
     reg = [e for e in entries if e['oldRating'] > 0]
     ex_reg = sum(1 for e in reg if pred[e['handle']] == e['newRating'])
     top = sorted(diffs.items(), key=lambda kv: -kv[1])[:6]
+    m = len(errs)
+    w5 = 100.0 * sum(1 for x in errs if abs(x) <= 5) / m
+    w20 = 100.0 * sum(1 for x in errs if abs(x) <= 20) / m
     print(f'[{cid}] n={len(entries)} inc1={info["inc1"]} inc2={info["inc2"]} | '
           f'exact={exact}/{len(entries)} ({100.0 * exact / len(entries):.1f}%) '
           f'regulars={ex_reg}/{len(reg)} ({100.0 * ex_reg / max(1, len(reg)):.1f}%)')
-    print(f'       top diffs: {top}')
+    print(f'       +-5: {w5:.1f}%  +-20: {w20:.1f}%  median: {statistics.median(errs):+.0f}  '
+          f'mean: {statistics.mean(errs):+.1f}')
+    print(f'       top diffs (most frequent, NOT the mean): {top}')
+    if cid >= 1900:
+        print('       (display-level prediction; modern rounds need the internal-rating '
+              'reconstruction - see exact_check.py)')
     return exact, len(entries), diffs
 
 

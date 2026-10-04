@@ -24,8 +24,10 @@ def _mine_key(result):
 
 def _rated_before(handle, update_ts):
     try:
-        hist = api.user_rating(handle)
+        hist = api.user_rating_cached(handle, require_fresh_after=update_ts)
     except Exception:
+        return None
+    if hist is None:
         return None
     return sum(1 for e in hist if e['ratingUpdateTimeSeconds'] < update_ts)
 

@@ -3,7 +3,8 @@
 
 Usage:
   virtual_history.py [--handle H] [--since YYYY-MM-DD] [--start N]
-                     [--refresh] [--force] [--outdir out] [--no-plots]
+                     [--refresh] [--force] [--exact [--exact-limit N]]
+                     [--outdir out] [--no-plots]
 
 Series:
   * performance: for every graded virtual, the rating at which the official
@@ -12,6 +13,16 @@ Series:
     date; the starting rating defaults to the first contest's performance
     (override with --start). Each next rating = previous + the change the
     official algorithm would give for that virtual result in that field.
+
+--exact: everything happens in one command. First the fast pass runs and the
+fast rating + plots are printed/written immediately. Then the missing
+k-histories of every graded contest's field are fetched (the long part: hours
+for big fields, resumable, permanently cached). Contests whose k-table
+completed are recomputed with true internal ratings, the plots/CSV are
+rewritten with the exact values (the fast curve stays as a dashed overlay)
+and the fast-vs-exact difference is printed. Without --exact the run stays
+fully fast; exact numbers appear automatically once a contest's k-table is
+complete (fetch_internals.py builds them in the background).
 
 Per-user results are cached in <outdir>/users/<handle>.json: re-running only
 adds NEW contests and rebuilds the outputs. --refresh re-reads your account
@@ -27,7 +38,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cflib import api, plotting, state  # noqa: E402
+from cflib import api, internals, plotting, state  # noqa: E402
 
 
 def tz():
@@ -46,76 +57,31 @@ def report_row(rec):
     return {kk: vv for kk, vv in rec.items() if kk != 'need_lut'}
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--handle', default='lollospadalaser')
-    ap.add_argument('--since', default=None, help='YYYY-MM-DD (inclusive)')
-    ap.add_argument('--start', type=float, default=None,
-                    help='starting rating for the chain (default: the first performance)')
-    ap.add_argument('--field-add', type=float, default=0.0,
-                    help='heuristic internal bump for unknown sub-1400 accounts')
-    ap.add_argument('--no-calibrate', action='store_true')
-    ap.add_argument('--max-cal', type=int, default=80)
-    ap.add_argument('--refresh', action='store_true',
-                    help='re-read your account data (new virtuals, rating state)')
-    ap.add_argument('--force', action='store_true',
-                    help='recompute every contest (ignore the per-user cache)')
-    ap.add_argument('--outdir', default=None)
-    ap.add_argument('--no-plots', action='store_true')
-    args = ap.parse_args()
+def finalize(rows, args, outdir):
+    """Render table/CSV/JSON/plots for the current row contents.
 
-    outdir = args.outdir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'out')
-    os.makedirs(outdir, exist_ok=True)
-
-    vcs = api.virtual_contests(args.handle, ttl=0 if args.refresh else 600)
-    if args.since:
-        cutoff = datetime.datetime.fromisoformat(args.since).replace(tzinfo=tz())
-        vcs = [v for v in vcs if v['start_ts'] >= cutoff.timestamp()]
-    if not vcs:
-        print('no virtual contests found in range')
-        return
-
-    st_path = state.state_path(outdir, args.handle)
-    st = state.load_state(st_path)
-    st['handle'] = args.handle
-
-    now = time.time()
-    rows = []
-    n_new = 0
-    for v in vcs:
-        cid = v['contestId']
-        rec = st['rows'].get(str(cid))
-        # recompute if missing, forced, or a recent contest that had no rating
-        # data yet (rating changes may not have been published on the first run)
-        recent_pending = (rec is not None and not rec.get('graded')
-                          and v['start_ts'] + 86400 > now)
-        if rec is None or args.force or recent_pending:
-            rec = state.compute_record(cid, args.handle, field_add=args.field_add,
-                                       do_calibrate=not args.no_calibrate,
-                                       max_cal=args.max_cal)
-            n_new += 1
-            tag = 'computed'
-        else:
-            tag = 'cached'
-        rec['date_ts'] = v['start_ts']
-        rec['date'] = fmt_dt(v['start_ts'])
-        rec['n_subs'] = v['n_subs']
-        st['rows'][str(cid)] = rec
-        perf = rec.get('performance')
-        extra = ''
-        if tag == 'computed' and perf is not None:
-            extra = (f"  perf={perf} raw={rec.get('performance_raw')}"
-                     + (f"  calibration={rec.get('offset'):+.0f} (n={rec.get('cal_n')})"
-                        if rec.get('cal_n') else ''))
-        print(f"[{rec['date']}] {cid} {rec['name'][:52]}  graded={rec.get('graded')} "
-              f"[{tag}]{extra}")
-        rows.append(rec)
-    state.save_state(st_path, st)
-    print(f'state: {n_new} computed, {len(rows) - n_new} from cache -> {st_path}')
-
+    Called once per run, or twice with --exact: a fast preview before the long
+    fetch and the final pass (exact where available) after it.
+    """
     start, chain_rows = state.chain(rows, start=args.start)
     chain_ids = {id(r) for r in chain_rows}
     ungraded = [r for r in rows if id(r) not in chain_ids]
+
+    # parallel chain over the fast approximations (for the diff display)
+    start_f = None
+    fast_by_cid = {}
+    chain_f = []
+    if any(r.get('fast') for r in rows):
+        def _fast_view(r):
+            m = dict(r)  # ALWAYS a copy: chains mutate the rows they walk
+            f = r.get('fast')
+            if f:
+                m.update({'performance': f['performance'], 'need_lut': f['need_lut'],
+                          'inc1': f['inc1'], 'inc2': f['inc2'],
+                          'offset': f.get('offset') or 0.0})
+            return m
+        start_f, chain_f = state.chain([_fast_view(r) for r in rows], start=args.start)
+        fast_by_cid = {r['contestId']: r for r in chain_f}
 
     # outputs
     csv_path = os.path.join(outdir, 'virtual_history.csv')
@@ -125,14 +91,19 @@ def main():
                      'penalty', 'score', 'place', 'place_method', 'coverage',
                      'performance_zero_move', 'performance_raw', 'perf_need',
                      'cal_median', 'cal_n', 'inc1', 'inc2',
-                     'rating_before', 'delta_sim', 'rating_after'])
+                     'rating_before', 'delta_sim', 'rating_after',
+                     'performance_fast', 'delta_fast', 'rating_after_fast'])
         for r in rows:
+            fr = fast_by_cid.get(r.get('contestId'))
             wr.writerow([r.get('contestId'), r.get('date'), r.get('name'), r.get('type'),
                          r.get('graded'), r.get('style'), r.get('solved'), r.get('penalty'),
                          r.get('score'), r.get('place'), r.get('place_method'), r.get('coverage'),
                          r.get('performance'), r.get('performance_raw'), r.get('performance_need'),
                          r.get('cal_median'), r.get('cal_n'), r.get('inc1'), r.get('inc2'),
-                         r.get('rating_before'), r.get('delta_sim'), r.get('rating_after')])
+                         r.get('rating_before'), r.get('delta_sim'), r.get('rating_after'),
+                         (fr.get('performance') if fr else ''),
+                         (fr.get('delta_sim') if fr else ''),
+                         (fr.get('rating_after') if fr else '')])
     json_path = os.path.join(outdir, 'virtual_history.json')
     with open(json_path, 'w') as fh:
         json.dump({'handle': args.handle, 'since': args.since,
@@ -149,18 +120,30 @@ def main():
             rating_series.append({'date': r['date_ts'], 'value': r['rating_after'],
                                   'label': str(r['contestId'])})
 
+    # dashed "approx (fast)" overlays: the full fast-only chain over all points
+    perf_extra = rating_extra = None
+    if chain_f and chain_rows:
+        perf_extra = [{'date': r['date_ts'], 'value': r['performance']}
+                      for r in chain_f]
+        rating_extra = ([{'date': chain_f[0]['date_ts'] - 1, 'value': start_f}]
+                        if start_f is not None else [])
+        rating_extra += [{'date': r['date_ts'], 'value': r['rating_after']}
+                         for r in chain_f if r.get('rating_after') is not None]
+
     if not args.no_plots:
         p1 = os.path.join(outdir, 'history_performance.png')
         ok1 = plotting.series_png(perf_series, p1, f'Virtual-contest performance '
-                                  f'({args.handle})', 'zero-move performance rating')
+                                  f'({args.handle})', 'zero-move performance rating',
+                                  extra=perf_extra)
         p2 = os.path.join(outdir, 'history_rating.png')
         ok2 = plotting.series_png(rating_series, p2, f'Simulated rating trajectory '
-                                  f'({args.handle})', 'rating (internal scale)')
+                                  f'({args.handle})', 'rating (internal scale)',
+                                  extra=rating_extra)
         print(f'png: {p1} ({ok1}) ; {p2} ({ok2})')
     html_path = plotting.report_html(
-        [('Performance (zero-move rating) per virtual contest', perf_series),
+        [('Performance (zero-move rating) per virtual contest', perf_series, perf_extra),
          ('Simulated rating trajectory (start = %s)' %
-          (f'{start:.0f}' if start is not None else 'n/a'), rating_series)],
+          (f'{start:.0f}' if start is not None else 'n/a'), rating_series, rating_extra)],
         os.path.join(outdir, 'history.html'),
         f'Codeforces virtual contests - {args.handle}')
     print(f'csv : {csv_path}')
@@ -186,11 +169,179 @@ def main():
         print()
         print(f"simulated rating after the last virtual: {chain_rows[-1]['rating_after']:.0f}"
               f"  (chain start {start:.0f}; this is the base used by suggest_problems.py)")
+    if fast_by_cid:
+        n_exact = sum(1 for r in chain_rows
+                      if (r.get('exact') or {}).get('state') == 'complete')
+        print()
+        print(f'fast (approx field + calibration) vs exact (real internal ratings) '
+              f'- {n_exact}/{len(chain_rows)} graded contests exact:')
+        for r in chain_rows:
+            if not r.get('fast'):
+                continue
+            fr = fast_by_cid.get(r['contestId'])
+            if not fr or fr.get('delta_sim') is None:
+                continue
+            print(f"  {r['contestId']}: perf {r['fast']['performance']} -> {r['performance']}"
+                  f" | delta {fr['delta_sim']:+d} -> {r['delta_sim']:+d}"
+                  f" | rating {fr['rating_after']:.0f} -> {r['rating_after']:.0f}")
+        if chain_f:
+            print(f"  final rating: fast {chain_f[-1]['rating_after']:.0f} -> "
+                  f"exact {chain_rows[-1]['rating_after']:.0f}")
+    partial = [r for r in rows if (r.get('exact') or {}).get('state') == 'partial']
+    if partial:
+        print()
+        print('exact mode in progress (k-histories fetched so far):')
+        for r in partial:
+            e = r['exact']
+            pct = 100.0 * e['resolved'] / max(1, e['n_participants'])
+            print(f"  {r['contestId']}: {e['resolved']}/{e['n_participants']} resolved "
+                  f"({pct:.1f}%) - run virtual_history.py --exact (or fetch_internals.py "
+                  f"--contest {r['contestId']}) to continue")
     if ungraded:
         print()
         print('excluded from the series (unrated/gym, no rating data):')
         for r in ungraded:
             print(f"  {r['contestId']} {r['name']} ({r['date'][:10]})")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--handle', default='lollospadalaser')
+    ap.add_argument('--since', default=None, help='YYYY-MM-DD (inclusive)')
+    ap.add_argument('--start', type=float, default=None,
+                    help='starting rating for the chain (default: the first performance)')
+    ap.add_argument('--field-add', type=float, default=0.0,
+                    help='heuristic internal bump for unknown sub-1400 accounts')
+    ap.add_argument('--no-calibrate', action='store_true')
+    ap.add_argument('--max-cal', type=int, default=80)
+    ap.add_argument('--refresh', action='store_true',
+                    help='re-read your account data (new virtuals, rating state)')
+    ap.add_argument('--force', action='store_true',
+                    help='recompute every contest (ignore the per-user cache)')
+    ap.add_argument('--outdir', default=None)
+    ap.add_argument('--no-plots', action='store_true')
+    ap.add_argument('--exact', action='store_true',
+                    help='one-command flow: fast results first, then fetch the '
+                         'missing k-histories (hours, resumable, cached forever), '
+                         'then rewrite the outputs with exact internal ratings '
+                         'and print the difference')
+    ap.add_argument('--exact-limit', type=int, default=None,
+                    help='cap fetches per --exact run (re-run to continue)')
+    args = ap.parse_args()
+
+    outdir = args.outdir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'out')
+    os.makedirs(outdir, exist_ok=True)
+
+    vcs = api.virtual_contests(args.handle, ttl=0 if args.refresh else 600)
+    if args.since:
+        cutoff = datetime.datetime.fromisoformat(args.since).replace(tzinfo=tz())
+        vcs = [v for v in vcs if v['start_ts'] >= cutoff.timestamp()]
+    if not vcs:
+        print('no virtual contests found in range')
+        return
+
+    st_path = state.state_path(outdir, args.handle)
+    st = state.load_state(st_path)
+    st['handle'] = args.handle
+
+    now = time.time()
+    rows = []
+    n_new = 0
+    for v in vcs:
+        cid = v['contestId']
+        rec = st['rows'].get(str(cid))
+        # recompute if missing, forced, a recent contest that had no rating
+        # data yet (published later), or a cached approx whose k-table has
+        # since completed (auto-upgrade to exact)
+        recent_pending = (rec is not None and not rec.get('graded')
+                          and v['start_ts'] + 86400 > now)
+        need_upgrade = False
+        if (rec is not None and rec.get('graded')
+                and (rec.get('exact') or {}).get('state') != 'complete'):
+            ready, _, _ = internals.exact_ready(cid)
+            need_upgrade = ready
+        if rec is None or args.force or recent_pending or need_upgrade:
+            rec = state.compute_record(cid, args.handle, field_add=args.field_add,
+                                       do_calibrate=not args.no_calibrate,
+                                       max_cal=args.max_cal)
+            n_new += 1
+            tag = 'computed'
+        else:
+            tag = 'cached'
+        if (rec.get('exact') or {}).get('state') == 'complete':
+            tag += ' [exact]'
+        rec['date_ts'] = v['start_ts']
+        rec['date'] = fmt_dt(v['start_ts'])
+        rec['n_subs'] = v['n_subs']
+        st['rows'][str(cid)] = rec
+        perf = rec.get('performance')
+        extra = ''
+        if tag.startswith('computed') and perf is not None:
+            extra = (f"  perf={perf} raw={rec.get('performance_raw')}"
+                     + (f"  calibration={rec.get('offset'):+.0f} (n={rec.get('cal_n')})"
+                        if rec.get('cal_n') else ''))
+        print(f"[{rec['date']}] {cid} {rec['name'][:52]}  graded={rec.get('graded')} "
+              f"[{tag}]{extra}")
+        rows.append(rec)
+    state.save_state(st_path, st)
+    print(f'state: {n_new} computed, {len(rows) - n_new} from cache -> {st_path}')
+
+    # exact mode: fast preview first, then fetch the k-histories of graded
+    # contests still approximated, upgrade whatever became complete, and let
+    # the final finalize() pass write the exact outputs + difference.
+    if args.exact:
+        todo = []
+        for r in rows:
+            if (r.get('graded') and r.get('place') is not None
+                    and (r.get('exact') or {}).get('state') != 'complete'):
+                ready, _, rc = internals.exact_ready(r['contestId'])
+                if not ready and rc:
+                    todo.append((r['contestId'], rc))
+        if not todo:
+            print('exact mode: nothing to fetch (every graded contest is complete)')
+            finalize(rows, args, outdir)
+        else:
+            todo.sort(key=lambda cr: len(cr[1]))
+            print()
+            print('---- fast pass: current approximation (plots/CSV written now; the '
+                  'exact numbers land after the fetch, below) ----')
+            finalize(rows, args, outdir)
+            print()
+            print(f'exact mode: fetching k-histories for {len(todo)} contests '
+                  f'(largest field {len(todo[-1][1])} participants) - the long part; '
+                  f'resumable, cached forever')
+            res = internals.fetch_fields(
+                todo, limit=args.exact_limit,
+                logfile=os.path.join(outdir, 'fetch_internals.log'))
+            print(f"fetched {res['fetched']} histories in {res['elapsed_s']:.0f}s "
+                  f"({res['gone']} gone/unresolvable)")
+            for cid, s in res['per_contest'].items():
+                print(f"  {cid}: {s['resolved']}/{s['n']} resolved"
+                      + ('  COMPLETE' if s['complete'] else '  incomplete (re-run to continue)'))
+            for i, r in enumerate(rows):
+                if (r.get('graded') and r.get('place') is not None
+                        and (r.get('exact') or {}).get('state') != 'complete'):
+                    ready, _, _ = internals.exact_ready(r['contestId'])
+                    if ready:
+                        rec = state.compute_record(r['contestId'], args.handle,
+                                                   field_add=args.field_add,
+                                                   do_calibrate=not args.no_calibrate,
+                                                   max_cal=args.max_cal)
+                        rec['date_ts'] = r['date_ts']
+                        rec['date'] = r['date']
+                        rec['n_subs'] = r['n_subs']
+                        rows[i] = rec
+                        st['rows'][str(r['contestId'])] = rec
+                        v = (rec.get('exact') or {}).get('validation') or {}
+                        print(f"  contest {r['contestId']}: upgraded to exact"
+                              + (f" (validation: {v.get('exact_pct')}% exact of {v.get('n')})"
+                                 if v else ''))
+            state.save_state(st_path, st)
+            print()
+            print('---- final pass: exact where available ----')
+            finalize(rows, args, outdir)
+    else:
+        finalize(rows, args, outdir)
 
 
 if __name__ == '__main__':
