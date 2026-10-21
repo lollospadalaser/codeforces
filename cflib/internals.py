@@ -76,8 +76,22 @@ def load_ktable(cid):
 
 
 def save_ktable(t):
+    """Checkpoint the k-table. Merges with what is already on disk so two runs
+    sharing the cache cannot erase each other's fetched handles."""
     os.makedirs(api.CACHE_DIR, exist_ok=True)
     path = ktable_path(t['contestId'])
+    try:
+        with open(path) as fh:
+            on_disk = json.load(fh)
+    except (OSError, ValueError):
+        on_disk = {}
+    merged = dict(on_disk.get('k') or {})
+    merged.update(t.get('k') or {})
+    merged_adj = dict(on_disk.get('kadj') or {})
+    merged_adj.update(t.get('kadj') or {})
+    gone = sorted(set(on_disk.get('gone') or []) | set(t.get('gone') or []))
+    t = dict(t, k=merged, kadj=merged_adj, gone=gone,
+             update_ts=t.get('update_ts') or on_disk.get('update_ts'))
     tmp = path + '.tmp'
     with open(tmp, 'w') as fh:
         json.dump(t, fh, separators=(',', ':'))
