@@ -13,6 +13,10 @@ Series:
     date; the starting rating defaults to the first contest's performance
     (override with --start). Each next rating = previous + the change the
     official algorithm would give for that virtual result in that field.
+    A virtual whose simulated rating is outside the round's rated range
+    (division limits, e.g. Div. 3 rounds rate below 1600) is NOT rated: the
+    rating stays unchanged, the entry leaves the rating plot (its delta shows
+    as "unrated"), while its performance is still computed and plotted.
 
 --exact: everything happens in one command. First the fast pass runs and the
 fast rating + plots are printed/written immediately. Then the missing
@@ -38,7 +42,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cflib import api, internals, plotting, state  # noqa: E402
+from cflib import api, bands, internals, plotting, state  # noqa: E402
 
 
 def tz():
@@ -91,6 +95,7 @@ def finalize(rows, args, outdir):
                      'penalty', 'score', 'place', 'place_method', 'coverage',
                      'performance_zero_move', 'performance_raw', 'perf_need',
                      'cal_median', 'cal_n', 'inc1', 'inc2',
+                     'rated', 'rated_band', 'delta_if_rated',
                      'rating_before', 'delta_sim', 'rating_after',
                      'performance_fast', 'delta_fast', 'rating_after_fast'])
         for r in rows:
@@ -100,6 +105,10 @@ def finalize(rows, args, outdir):
                          r.get('score'), r.get('place'), r.get('place_method'), r.get('coverage'),
                          r.get('performance'), r.get('performance_raw'), r.get('performance_need'),
                          r.get('cal_median'), r.get('cal_n'), r.get('inc1'), r.get('inc2'),
+                         (r.get('rated') if r.get('delta_sim') is not None else ''),
+                         (bands.fmt_band(r['band']) if r.get('band') else
+                          ('' if r.get('delta_sim') is None else '0..inf')),
+                         (r.get('delta_would') if r.get('delta_would') is not None else ''),
                          r.get('rating_before'), r.get('delta_sim'), r.get('rating_after'),
                          (fr.get('performance') if fr else ''),
                          (fr.get('delta_sim') if fr else ''),
@@ -117,6 +126,8 @@ def finalize(rows, args, outdir):
         rating_series.append({'date': chain_rows[0]['date_ts'] - 1, 'value': start,
                               'label': 'start'})
         for r in chain_rows:
+            if not r.get('rated', True):
+                continue  # outside the round's rated range: no rating point
             rating_series.append({'date': r['date_ts'], 'value': r['rating_after'],
                                   'label': str(r['contestId'])})
 
@@ -128,7 +139,8 @@ def finalize(rows, args, outdir):
         rating_extra = ([{'date': chain_f[0]['date_ts'] - 1, 'value': start_f}]
                         if start_f is not None else [])
         rating_extra += [{'date': r['date_ts'], 'value': r['rating_after']}
-                         for r in chain_f if r.get('rating_after') is not None]
+                         for r in chain_f
+                         if r.get('rated', True) and r.get('rating_after') is not None]
 
     if not args.no_plots:
         p1 = os.path.join(outdir, 'history_performance.png')
@@ -152,19 +164,35 @@ def finalize(rows, args, outdir):
 
     print()
     print(f'{"date":16s} {"contest":26s} {"res":>10s} {"place":>7s} {"perf":>6s} '
-          f'{"delta":>6s} {"rating":>7s}')
+          f'{"delta":>7s} {"rating":>7s}')
     for r in rows:
         res = ''
         if r.get('solved') is not None:
             res = f"{r['solved']}sol" + (f"/{r['penalty']}p" if r.get('penalty') is not None else
                                          (f"/{r['score']}pt" if r.get('score') is not None else ''))
         perf = f"{r['performance']:.0f}" if r.get('performance') is not None else '-'
-        delta = f"{r['delta_sim']:+d}" if r.get('delta_sim') is not None else '-'
+        if r.get('delta_sim') is None:
+            delta = '-'
+        elif r.get('rated', True):
+            delta = f"{r['delta_sim']:+d}"
+        else:
+            delta = 'unrated'
         rat = f"{r['rating_after']:.0f}" if r.get('rating_after') is not None else '-'
         place = f"{int(round(r['place']))}" if r.get('place') is not None else '-'
         print(f"{r['date'][:16]:16s} {str(r['contestId']) + ' ' + r['name'][:20]:26s} "
-              f"{res:>10s} {str(place):>7s} {perf:>6s} {delta:>6s} {rat:>7s}   "
-              f"{'[unrated]' if not r.get('graded') else ''}")
+              f"{res:>10s} {str(place):>7s} {perf:>6s} {delta:>7s} {rat:>7s}   "
+              f"{'[no rating]' if not r.get('graded') else ''}")
+    unrated_band = [r for r in chain_rows if not r.get('rated', True)]
+    if unrated_band:
+        print()
+        print('not rated for you: rating outside the round\'s range (rating unchanged, '
+              'performance still shown):')
+        for r in unrated_band:
+            lo, hi = r['band']
+            would = (f", would have been {r['delta_would']:+d}"
+                     if r.get('delta_would') is not None else '')
+            print(f"  {r['contestId']}: rated range {bands.fmt_band((lo, hi))}, "
+                  f"your simulated rating {r['rating_before']:.0f}{would}")
     if chain_rows:
         print()
         print(f"simulated rating after the last virtual: {chain_rows[-1]['rating_after']:.0f}"
@@ -181,8 +209,10 @@ def finalize(rows, args, outdir):
             fr = fast_by_cid.get(r['contestId'])
             if not fr or fr.get('delta_sim') is None:
                 continue
+            fd = f"{fr['delta_sim']:+d}" if fr.get('rated', True) else 'unrated'
+            ed = f"{r['delta_sim']:+d}" if r.get('rated', True) else 'unrated'
             print(f"  {r['contestId']}: perf {r['fast']['performance']} -> {r['performance']}"
-                  f" | delta {fr['delta_sim']:+d} -> {r['delta_sim']:+d}"
+                  f" | delta {fd} -> {ed}"
                   f" | rating {fr['rating_after']:.0f} -> {r['rating_after']:.0f}")
         if chain_f:
             print(f"  final rating: fast {chain_f[-1]['rating_after']:.0f} -> "
@@ -220,13 +250,13 @@ def main():
                     help='recompute every contest (ignore the per-user cache)')
     ap.add_argument('--outdir', default=None)
     ap.add_argument('--no-plots', action='store_true')
+    ap.add_argument('--fast', action='store_true',
+                    help='fast pass only: skip the exact k-history fetch '
+                         '(no long downloads; results stay approximate)')
     ap.add_argument('--exact', action='store_true',
-                    help='one-command flow: fast results first, then fetch the '
-                         'missing k-histories (hours, resumable, cached forever), '
-                         'then rewrite the outputs with exact internal ratings '
-                         'and print the difference')
+                    help='(kept for compatibility; the exact flow is the default)')
     ap.add_argument('--exact-limit', type=int, default=None,
-                    help='cap fetches per --exact run (re-run to continue)')
+                    help='cap k-history fetches per run (re-run to continue)')
     args = ap.parse_args()
 
     outdir = args.outdir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'out')
@@ -260,7 +290,9 @@ def main():
                 and (rec.get('exact') or {}).get('state') != 'complete'):
             ready, _, _ = internals.exact_ready(cid)
             need_upgrade = ready
-        if rec is None or args.force or recent_pending or need_upgrade:
+        stale_cal = bool(args.no_calibrate and rec is not None
+                         and (rec.get('offset') or rec.get('cal_n')))
+        if rec is None or args.force or recent_pending or need_upgrade or stale_cal:
             rec = state.compute_record(cid, args.handle, field_add=args.field_add,
                                        do_calibrate=not args.no_calibrate,
                                        max_cal=args.max_cal)
@@ -286,10 +318,10 @@ def main():
     state.save_state(st_path, st)
     print(f'state: {n_new} computed, {len(rows) - n_new} from cache -> {st_path}')
 
-    # exact mode: fast preview first, then fetch the k-histories of graded
-    # contests still approximated, upgrade whatever became complete, and let
-    # the final finalize() pass write the exact outputs + difference.
-    if args.exact:
+    # exact mode (default): fast preview first, then fetch the k-histories of
+    # graded contests still approximated, upgrade whatever became complete,
+    # and let the final finalize() pass write the exact outputs + difference.
+    if not args.fast:
         todo = []
         for r in rows:
             if (r.get('graded') and r.get('place') is not None

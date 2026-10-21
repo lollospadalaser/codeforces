@@ -11,7 +11,7 @@ import json
 import os
 import time
 
-from . import api, engine, internals, rating, scores
+from . import api, bands, engine, internals, rating, scores
 
 STATE_VERSION = 3
 LUT_MAX = 8000
@@ -119,6 +119,13 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
             ex_sim = engine.Sim(rc, place, 1500.0, field_add=field_add, rows=rows)
             samples = internals.validation_samples(rc, t, field_add)
             val = ex_sim.calibrate(samples) if samples else None
+            # The exact field still carries the modern-era residual (the hidden
+            # adjustment layer: measured -5..-29 pts on 2022+ rounds), so the
+            # same-score calibration must be applied here too. Measured delta
+            # MAE with exact internals: 11.8 pts without it, 2.3 with it.
+            cal_ex = (engine.calibrate_for(ex_sim, rc, standings, result, max_cal=max_cal)
+                      if do_calibrate else None)
+            offset_ex = cal_ex['median'] if cal_ex else 0.0
             rec['fast'] = {
                 'performance': rec['performance'],
                 'performance_raw': rec['performance_raw'],
@@ -126,14 +133,19 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
                 'need_lut': rec['need_lut'],
                 'cal_median': rec.get('cal_median'), 'cal_n': rec.get('cal_n'),
             }
-            rec['performance'] = ex_sim.zero_move(0.0)
-            rec['performance_raw'] = rec['performance']
+            rec['performance'] = ex_sim.zero_move(offset_ex)
+            rec['performance_raw'] = ex_sim.zero_move(0.0)
             rec['performance_need'] = ex_sim.need(1500.0)
             rec['inc1'] = ex_sim.info['inc1']
             rec['inc2'] = ex_sim.info['inc2']
-            rec['offset'] = 0.0
+            rec['offset'] = offset_ex
             for key in ('cal_median', 'cal_n', 'cal_p10', 'cal_p90'):
                 rec.pop(key, None)
+            if cal_ex:
+                rec['cal_median'] = cal_ex['median']
+                rec['cal_n'] = cal_ex['n']
+                rec['cal_p10'] = cal_ex['p10']
+                rec['cal_p90'] = cal_ex['p90']
             rec['need_lut'] = [ex_sim.need(r) for r in range(0, LUT_MAX + 1)]
             vstats = None
             if val and val.get('values'):
@@ -172,9 +184,13 @@ def delta_from_record(rec, r, source=None):
 def chain(rows, start=None, source=None):
     """Simulated rating career over the given records in date order: each
     contest's change is computed at the running rating (via delta_from_record).
-    Returns (start, chain_rows); chain_rows have delta_sim/rating_before/
-    rating_after set. start defaults to the first contest's performance.
-    Contests without a place or rating data are skipped."""
+    Contests the running rating is OUTSIDE the round's rated range contribute
+    no change at all (`rated` False, delta_sim 0; the would-be change is kept
+    as delta_would) - exactly like Codeforces, which leaves out-of-range
+    participants unrated. Returns (start, chain_rows); chain_rows have
+    delta_sim/rating_before/rating_after set. start defaults to the first
+    contest's performance. Contests without a place or rating data are
+    skipped."""
     chain_rows = sorted(
         (r for r in rows if r.get('need_lut') and r.get('performance') is not None),
         key=lambda r: r.get('date_ts', r.get('virtual_start_ts') or 0))
@@ -184,7 +200,12 @@ def chain(rows, start=None, source=None):
           else max(0.0, chain_rows[0]['performance']))
     cursor = st
     for r in chain_rows:
-        r['delta_sim'] = delta_from_record(r, cursor, source=source)
+        d = delta_from_record(r, cursor, source=source)
+        r['band'] = list(bands.rated_band(r['contestId'])) if r.get('contestId') else [0, None]
+        lo, hi = r['band']
+        r['rated'] = ((lo or 0) <= cursor) and (hi is None or cursor < hi)
+        r['delta_sim'] = d if r['rated'] else 0
+        r['delta_would'] = None if r['rated'] else d
         r['rating_before'] = cursor
         cursor += r['delta_sim']
         r['rating_after'] = cursor
