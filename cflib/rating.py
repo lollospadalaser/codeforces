@@ -80,19 +80,26 @@ def build_ctx(rows):
     return FieldCtx(st, g, len(rows), items)
 
 
-def need_for(ctx, own_rating, place):
-    """Integer needRating for a participant with `own_rating` at `place`
-    (excludes the participant's own term, exactly like the fixed official code)."""
+def need_for(ctx, own_rating, place, self_excluded=True):
+    """Integer needRating for a participant with `own_rating` at `place`.
+
+    `self_excluded=True` is the April-2016-and-later official behaviour: the
+    participant's own term is removed from the seed. Contests before that fix
+    (and the whole pre-Oct-2015 system) counted the participant against
+    themselves, which shifts needRating by a fraction of a point per rating
+    step - measurable on 2010-2015 rounds."""
     own = int(round(own_rating))
     if 1 <= own <= MAX_RATING:
-        seed = ctx.st[own] - 0.5
+        seed = ctx.st[own] - (0.5 if self_excluded else 0.0)
     else:
-        seed = 1.0 + sum(c * ctx.g(own - v) for v, c in ctx.items) - ctx.g(0.0)
+        seed = 1.0 + sum(c * ctx.g(own - v) for v, c in ctx.items)
+        if self_excluded:
+            seed -= ctx.g(0.0)
     m = math.sqrt(place * seed)
     left, right = 1, MAX_RATING
     while right - left > 1:
         mid = (left + right) // 2
-        sv = ctx.st[mid] - ctx.g(mid - own)
+        sv = ctx.st[mid] - (ctx.g(mid - own) if self_excluded else 0.0)
         if sv < m:
             right = mid
         else:
@@ -100,7 +107,7 @@ def need_for(ctx, own_rating, place):
     return left
 
 
-def _pipeline(rows, ctx=None):
+def _pipeline(rows, ctx=None, self_excluded=True):
     """Full rating-change pipeline. rows: [{'handle','rank','internal'}]."""
     n = len(rows)
     if n == 0:
@@ -110,7 +117,7 @@ def _pipeline(rows, ctx=None):
     per = []
     for r in rows:
         own = int(round(r['internal']))
-        need = need_for(ctx, own, r['rank'])
+        need = need_for(ctx, own, r['rank'], self_excluded)
         per.append([r['handle'], own, trunc_div(need - own, 2), r['rank']])
     per.sort(key=lambda t: (-t[1], t[3]))
     total = sum(t[2] for t in per)
@@ -125,9 +132,9 @@ def _pipeline(rows, ctx=None):
     return {t[0]: t[2] for t in per}, {'n': n, 'inc1': inc1, 'inc2': inc2, 'top_k': zsc}
 
 
-def compute_deltas(rows):
+def compute_deltas(rows, self_excluded=True):
     """rows: [{'handle','rank','internal'}]. Returns ({handle: delta}, info)."""
-    return _pipeline(rows)
+    return _pipeline(rows, self_excluded=self_excluded)
 
 
 # ---------------------------------------------------------------- account ----
@@ -215,19 +222,19 @@ def calibrate_offset(ctx, inc_total, samples):
     }
 
 
-def zero_move_rating(ctx, place, inc1, inc2, offset=0.0):
+def zero_move_rating(ctx, place, inc1, inc2, offset=0.0, self_excluded=True):
     """Rating R such that the final change (incl. corrections) is ~0:
     solve (need(R) - R)/2 + inc1 + inc2 + offset = 0 by fixed-point iteration,
     then a small integer sweep to absorb truncation."""
     inc = inc1 + inc2 + int(round(offset))
 
     def delta_at(r):
-        need = need_for(ctx, r, place)
+        need = need_for(ctx, r, place, self_excluded)
         return trunc_div(need - r, 2) + inc
 
     R = 1500
     for _ in range(30):
-        nxt = need_for(ctx, R, place) + 2 * inc
+        nxt = need_for(ctx, R, place, self_excluded) + 2 * inc
         if abs(nxt - R) <= 0.5:
             break
         R = nxt

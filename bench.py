@@ -26,6 +26,7 @@ Design notes
 import argparse
 import bisect
 import json
+import math
 import os
 import random
 import statistics
@@ -102,6 +103,9 @@ def pick_contests(args):
 # field construction + residual table
 # --------------------------------------------------------------------------- #
 def build_field(rc, mode, fa=0.0, ktable=None):
+    """mode: 'fast' | 'fast150' | 'exact' | 'pre2016' (self NOT excluded from the
+    seed - the pre-April-2016 official behaviour)."""
+    self_excluded = mode != 'pre2016'
     if mode == 'exact':
         if ktable is None or not internals.ktable_complete(rc, ktable):
             return None
@@ -113,7 +117,7 @@ def build_field(rc, mode, fa=0.0, ktable=None):
     # competition ranks from contest.ratingChanges.
     rows = rating.lastmember_ranks(rows)
     ctx = rating.build_ctx(rows)
-    deltas, info = rating._pipeline(rows, ctx)
+    deltas, info = rating._pipeline(rows, ctx, self_excluded=self_excluded)
     return rows, deltas, info, ctx
 
 
@@ -123,6 +127,7 @@ class Mode:
     def __init__(self, mode, built, rc, sc):
         rows, _deltas, info, ctx = built
         self.mode = mode
+        self.self_excluded = mode != 'pre2016' 
         self.info = info
         self.ctx = ctx
         self.inc = info['inc1'] + info['inc2']
@@ -147,8 +152,8 @@ class Mode:
         self.global_median = statistics.median(list(self.res.values())) if self.res else 0.0
 
     def _delta(self, own, place):
-        return rating.trunc_div(
-            int(round(rating.need_for(self.ctx, own, place))) - int(round(own)), 2) + self.inc
+        need = rating.need_for(self.ctx, own, place, self.self_excluded)
+        return rating.trunc_div(int(round(need)) - int(round(own)), 2) + self.inc
 
 
 def window_residual(peers, scores, score, windows=WINDOWS, min_n=20):
@@ -224,6 +229,67 @@ def est_2d(m, h, score):
     return est_rating_local(m, h, score)
 
 
+def _fit_regression(m):
+    """Residual ~ a + b*ln(place) + c*(rating/1000), fitted on the whole
+    ground-truth table. Captures the place/rating structure that a same-score
+    window misses when peers are sparse (bottom of the standings)."""
+    if getattr(m, '_reg', None) is not None:
+        return m._reg
+    xs = [(1.0, math.log(m.rank[h] + 1.0), m.internal[h] / 1000.0) for h in m.res]
+    ys = [m.res[h] for h in m.res]
+    n, k = len(ys), 3
+    if n < 30:
+        m._reg = None
+        return None
+    M = [[sum(x[a] * x[b] for x in xs) for b in range(k)] for a in range(k)]
+    v = [sum(x[a] * y for x, y in zip(xs, ys)) for a in range(k)]
+    # gaussian elimination with a small ridge term for stability
+    for i in range(k):
+        M[i][i] += 1e-9
+    for i in range(k):
+        piv = M[i][i]
+        if abs(piv) < 1e-12:
+            m._reg = None
+            return None
+        for j in range(i, k):
+            M[i][j] /= piv
+        v[i] /= piv
+        for r in range(k):
+            if r != i and M[r][i]:
+                f = M[r][i]
+                for j in range(i, k):
+                    M[r][j] -= f * M[i][j]
+                v[r] -= f * v[i]
+    m._reg = v
+    return v
+
+
+def est_reg(m, h, score):
+    coef = _fit_regression(m)
+    if coef is None:
+        return m.global_median
+    a, b, c = coef
+    return a + b * math.log(m.rank[h] + 1.0) + c * (m.internal[h] / 1000.0)
+
+
+def est_window_fallback(m, h, score):
+    """Same-score window; when it is too sparse, fall back to the rating-local
+    median, then to the field-wide median."""
+    peers, scores = m.res_all, m.res_scores
+    val, n = window_residual(peers, scores, score, windows=WINDOWS, min_n=20)
+    if val is not None:
+        return val
+    return est_rating_local(m, h, score)
+
+
+def est_blend(m, h, score):
+    """Average of the same-score window and the regression (they fail in
+    different places: the window at sparse scores, the regression elsewhere)."""
+    w = est_window_fallback(m, h, score)
+    r = est_reg(m, h, score)
+    return 0.5 * (w + r)
+
+
 VARIANTS = {
     'raw_pure':        ('fast', est_pure),
     'fast_global':     ('fast', est_global),
@@ -232,12 +298,21 @@ VARIANTS = {
     'fast_window_narrow': ('fast', est_window_narrow),
     'fast_rating_local': ('fast', est_rating_local),
     'fast_2d':         ('fast', est_2d),
+    'fast_reg':        ('fast', est_reg),
+    'fast_window_fb':  ('fast', est_window_fallback),
+    'fast_blend':      ('fast', est_blend),
+    'fast50_pure':     ('fast50', est_pure),
+    'fast80_pure':     ('fast80', est_pure),
     'fast150_pure':    ('fast150', est_pure),
     'fast150_window':  ('fast150', est_window),
     'exact_pure':      ('exact', est_pure),
     'exact_global':    ('exact', est_global),
     'exact_window':    ('exact', est_window),
     'exact_window_narrow': ('exact', est_window_narrow),
+    'pre2016_pure':    ('pre2016', est_pure),
+    'pre2016_window':  ('pre2016', est_window),
+    'exact_reg':       ('exact', est_reg),
+    'exact_window_fb': ('exact', est_window_fallback),
 }
 
 
@@ -259,7 +334,11 @@ def run_contest(cid, tag, n_users, variants, rng, verbose=True):
     div = division_of(meta.get('name'))
 
     modes = {}
-    for need, fa in (('fast', 0.0), ('fast150', 150.0), ('exact', 0.0)):
+    plan = [('fast', 0.0), ('fast50', 50.0), ('fast80', 80.0),
+            ('fast150', 150.0), ('exact', 0.0)]
+    if era < '2016-04':      # the self-inclusion era (pre-April-2016 fix)
+        plan.append(('pre2016', 0.0))
+    for need, fa in plan:
         built = build_field(rc, need, fa, ktable)
         if built is None:
             continue
