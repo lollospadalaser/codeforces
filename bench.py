@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Heavy benchmark: predicted rating delta vs the delta Codeforces actually gave.
+
+For each contest it samples established participants (oldRating >= 1400, so the
+displayed rating IS the internal one and the official delta IS exact ground
+truth), predicts their delta with every configured pipeline variant, and reports
+MAE / median error / bias per variant, per division and per era.
+
+Usage:
+    bench.py                        # his contests + 10 random Div1/Div2/Div3
+    bench.py --contests his         # only the contests he virtually took part in
+    bench.py --contests 1397 1305   # explicit contests
+    bench.py --n-users 50
+    bench.py --variants raw_pure fast_window exact_window
+    bench.py --out out/bench        # -> out/bench.jsonl + out/bench_summary.json
+
+Design notes
+------------
+* Ground truth needs no API call: for an established participant the official
+  internal delta is newRating - oldRating (no promotion pending at k >= 6).
+* Field modes: 'fast' (displayed), 'fast150' (displayed + 150 under 1400),
+  'exact' (true internals from the contest's k-table; skipped when incomplete).
+* Corrections estimate the residual r = d_true - d_model over ground-truth
+  participants; VARIANTS is a registry, so a new idea is one entry.
+"""
+import argparse
+import bisect
+import json
+import os
+import random
+import statistics
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cflib import api, internals, rating, state  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUTDIR = os.path.join(HERE, 'out')
+SEED = 20261021
+WINDOWS = (1, 5, 20, 50, 200, 1000)
+
+
+# --------------------------------------------------------------------------- #
+# contest selection
+# --------------------------------------------------------------------------- #
+def division_of(name):
+    n = name or ''
+    if 'Div. 1 + Div. 2' in n or 'Div.1 + Div.2' in n:
+        return 'combined'
+    if 'Div. 4' in n:
+        return 'div4'
+    if 'Div. 3' in n:
+        return 'div3'
+    if 'Div. 2' in n and 'Div. 1' not in n:
+        return 'div2'
+    if 'Div. 1' in n and 'Div. 2' not in n:
+        return 'div1'
+    if 'Educational' in n:
+        return 'edu'
+    return 'other'
+
+
+def his_contests(handle='lollospadalaser'):
+    try:
+        with open(state.state_path(OUTDIR, handle)) as fh:
+            st = json.load(fh)
+    except OSError:
+        return []
+    return sorted({int(r['contestId']) for r in st['rows'].values()
+                   if r.get('graded') and r.get('contestId')})
+
+
+def pick_contests(args):
+    if args.contests and args.contests[0] not in ('auto', 'his'):
+        return [(int(c), 'explicit') for c in args.contests]
+    chosen = []
+    if not args.contests or args.contests[0] == 'auto':
+        chosen += [(c, 'his') for c in his_contests()]
+    if args.contests and args.contests[0] == 'his':
+        return chosen
+    by_div = {}
+    for c in api.contest_list() or []:
+        if c.get('phase') != 'FINISHED' or c.get('id') is None:
+            continue
+        if '(Div.' not in (c.get('name') or ''):
+            continue
+        by_div.setdefault(division_of(c['name']), []).append(c)
+    rng = random.Random(SEED)
+    for div, want in (('div1', 10), ('div2', 10), ('div3', 10)):
+        pool = [c for c in sorted(by_div.get(div, []), key=lambda c: c['id'])
+                if (args.min_id is None or c['id'] >= args.min_id)
+                and (args.max_id is None or c['id'] <= args.max_id)]
+        chosen += [(c['id'], div) for c in rng.sample(pool, min(want, len(pool)))]
+    seen, uniq = set(), []
+    for cid, tag in chosen:
+        if cid not in seen:
+            seen.add(cid)
+            uniq.append((cid, tag))
+    return uniq
+
+
+# --------------------------------------------------------------------------- #
+# field construction + residual table
+# --------------------------------------------------------------------------- #
+def build_field(rc, mode, fa=0.0, ktable=None):
+    if mode == 'exact':
+        if ktable is None or not internals.ktable_complete(rc, ktable):
+            return None
+        rows, _ = internals.exact_rows(rc, ktable, fa)
+    else:
+        rows = rating.internals_from_ratingchanges(rc, field_add=fa)
+    ctx = rating.build_ctx(rating.lastmember_ranks([dict(r) for r in rows]))
+    deltas, info = rating._pipeline(rows, ctx)
+    return rows, deltas, info, ctx
+
+
+class Mode:
+    """One field mode: the delta model plus the residual table it implies."""
+
+    def __init__(self, mode, built, rc, sc):
+        rows, _deltas, info, ctx = built
+        self.mode = mode
+        self.info = info
+        self.ctx = ctx
+        self.inc = info['inc1'] + info['inc2']
+        self.rank = {r['handle']: r['rank'] for r in rows}
+        self.internal = {r['handle']: r['internal'] for r in rows}
+        # residual table over established, scored participants (exact truth)
+        self.res = {}
+        for e in rc:
+            h, old = e['handle'], e['oldRating']
+            if old < 1400 or h not in self.rank:
+                continue
+            if sc.get(h, (None,))[0] is None:
+                continue
+            self.res[h] = (e['newRating'] - old) - self._delta(self.internal[h], self.rank[h])
+        self.res_all = sorted((sc[h][0], r) for h, r in self.res.items())
+        self.res_scores = [p[0] for p in self.res_all]
+        self.global_median = statistics.median(list(self.res.values())) if self.res else 0.0
+
+    def _delta(self, own, place):
+        return rating.trunc_div(
+            int(round(rating.need_for(self.ctx, own, place))) - int(round(own)), 2) + self.inc
+
+
+def window_residual(peers, scores, score, windows=WINDOWS, min_n=20):
+    """Median residual of the closest same-score peers (first window with >= min_n)."""
+    if score is None:
+        return None, 0
+    for w in windows:
+        lo = bisect.bisect_left(scores, score - w)
+        hi = bisect.bisect_right(scores, score + w)
+        block = peers[lo:hi]
+        if len(block) >= min_n:
+            return statistics.median([b[1] for b in block]), len(block)
+    return None, 0
+
+
+# --------------------------------------------------------------------------- #
+# estimators: name -> fn(mode, handle, score) -> offset
+# --------------------------------------------------------------------------- #
+def est_pure(m, h, score):
+    return 0.0
+
+
+def est_global(m, h, score):
+    return m.global_median
+
+
+def est_window(m, h, score):
+    peers, scores = m.res_all, m.res_scores
+    val, n = window_residual(peers, scores, score)
+    return val if val is not None else m.global_median
+
+
+def est_window_wide(m, h, score):
+    peers, scores = m.res_all, m.res_scores
+    val, n = window_residual(peers, scores, score, windows=(200, 1000))
+    return val if val is not None else m.global_median
+
+
+def est_window_narrow(m, h, score):
+    peers, scores = m.res_all, m.res_scores
+    val, n = window_residual(peers, scores, score, windows=(1, 5, 20), min_n=10)
+    return val if val is not None else m.global_median
+
+
+VARIANTS = {
+    'raw_pure':        ('fast', est_pure),
+    'fast_global':     ('fast', est_global),
+    'fast_window':     ('fast', est_window),
+    'fast_window_wide': ('fast', est_window_wide),
+    'fast_window_narrow': ('fast', est_window_narrow),
+    'fast150_pure':    ('fast150', est_pure),
+    'fast150_window':  ('fast150', est_window),
+    'exact_pure':      ('exact', est_pure),
+    'exact_global':    ('exact', est_global),
+    'exact_window':    ('exact', est_window),
+    'exact_window_narrow': ('exact', est_window_narrow),
+}
+
+
+# --------------------------------------------------------------------------- #
+def run_contest(cid, tag, n_users, variants, rng, verbose=True):
+    rc = api.rating_changes(cid)
+    if not rc:
+        return None
+    meta = api.contest_meta(cid) or {}
+    standings = api.contest_standings(cid)
+    sc = {}
+    for row in (standings or {}).get('rows') or []:
+        members = row['party'].get('members') or []
+        if len(members) == 1:
+            sc[members[0]['handle']] = (row.get('points'), row.get('penalty'))
+    ktable = internals.load_ktable(cid)
+    ts = meta.get('startTimeSeconds')
+    era = time.strftime('%Y-%m', time.gmtime(ts)) if ts else '?'
+    div = division_of(meta.get('name'))
+
+    modes = {}
+    for need, fa in (('fast', 0.0), ('fast150', 150.0), ('exact', 0.0)):
+        built = build_field(rc, need, fa, ktable)
+        if built is None:
+            continue
+        m = Mode(need, built, rc, sc)
+        m.res_scores = [p[0] for p in m.res_all]
+        modes[need] = m
+    if 'fast' not in modes or not modes['fast'].res:
+        return None
+
+    base = modes['fast']
+    targets = [e for e in rc
+               if e['oldRating'] >= 1400 and e['handle'] in base.res
+               and sc.get(e['handle'], (None,))[0] is not None]
+    if len(targets) < 10:
+        return None
+    sample = rng.sample(targets, min(n_users, len(targets)))
+
+    rows_out = []
+    for e in sample:
+        h = e['handle']
+        rec = {'contest': cid, 'handle': h, 'rank': base.rank[h],
+               'rating': e['oldRating'], 'score': sc[h][0], 'era': era,
+               'div': div, 'tag': tag, 'd_true': e['newRating'] - e['oldRating']}
+        for name in variants:
+            mode, est = VARIANTS[name]
+            m = modes.get(mode)
+            if m is None or h not in m.internal:
+                continue
+            d_model = m._delta(m.internal[h], m.rank[h])
+            off = est(m, h, rec['score'])
+            rec[name] = d_model + int(round(off or 0.0))
+        rows_out.append(rec)
+    if verbose:
+        bits = []
+        for name in variants:
+            errs = [abs(x[name] - x['d_true']) for x in rows_out if name in x]
+            if errs:
+                bits.append(f'{name}={statistics.mean(errs):.1f}')
+        print(f'[{cid:>5}] {div:<9} {era} n={len(rows_out):>3} modes={"+".join(modes)} '
+              + ' '.join(bits), flush=True)
+    return rows_out
+
+
+# --------------------------------------------------------------------------- #
+def summarise(all_rows, variants, group=None):
+    def rows_for(pred):
+        return [x for x in all_rows if pred(x)]
+
+    out = {}
+    for name in variants:
+        errs = [x[name] - x['d_true'] for x in all_rows if name in x]
+        if not errs:
+            continue
+        a = [abs(e) for e in errs]
+        out[name] = {'n': len(errs), 'mae': statistics.mean(a),
+                     'median': statistics.median(errs),
+                     'bias': statistics.mean(errs),
+                     'p90': sorted(a)[int(0.9 * (len(a) - 1))]}
+    return out
+
+
+def print_table(stats, title):
+    print(f'\n--- {title} ---')
+    print(f'{"variant":<22} {"n":>6} {"MAE":>6} {"median":>7} {"bias":>7} {"p90":>5}')
+    for name, s in sorted(stats.items(), key=lambda kv: kv[1]['mae']):
+        print(f'{name:<22} {s["n"]:>6} {s["mae"]:>6.2f} {s["median"]:>+7.1f} '
+              f'{s["bias"]:>+7.2f} {s["p90"]:>5}')
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--contests', nargs='*', default=['auto'],
+                    help="'auto' (his + random div1/2/3), 'his', or explicit ids")
+    ap.add_argument('--n-users', type=int, default=50)
+    ap.add_argument('--variants', nargs='*', default=list(VARIANTS))
+    ap.add_argument('--min-id', type=int, default=1100)
+    ap.add_argument('--max-id', type=int, default=None)
+    ap.add_argument('--out', default=os.path.join(OUTDIR, 'bench'))
+    args = ap.parse_args()
+
+    unknown = [v for v in args.variants if v not in VARIANTS]
+    if unknown:
+        sys.exit(f'unknown variants: {unknown}\nknown: {list(VARIANTS)}')
+    rng = random.Random(SEED)
+    chosen = pick_contests(args)
+    print(f'{len(chosen)} contests: ' + ', '.join(f'{c}({t})' for c, t in chosen), flush=True)
+
+    all_rows, failed = [], []
+    t0 = time.time()
+    for cid, tag in chosen:
+        try:
+            rows = run_contest(cid, tag, args.n_users, args.variants, rng)
+        except Exception as exc:  # noqa: BLE001 - keep the benchmark going
+            print(f'[{cid}] FAILED: {type(exc).__name__}: {exc}', flush=True)
+            failed.append({'contest': cid, 'error': f'{type(exc).__name__}: {exc}'})
+            continue
+        if rows:
+            all_rows += rows
+        else:
+            failed.append({'contest': cid, 'error': 'no usable field/targets'})
+
+    if not all_rows:
+        sys.exit('no results')
+    stats = summarise(all_rows, args.variants)
+    print_table(stats, f'all contests ({len(all_rows)} targets, {time.time()-t0:.0f}s)')
+    # era split: the 2015/2016 regime change and the 2020 new-account change
+    for label, pred in (('era >= 2020-06 (new-account scheme)', lambda x: x['era'] >= '2020-06'),
+                        ('era 2016-05 .. 2020-05', lambda x: '2016-05' <= x['era'] < '2020-06'),
+                        ('era < 2016-05 (old system)', lambda x: x['era'] < '2016-05')):
+        sub = [x for x in all_rows if pred(x)]
+        if sub:
+            print_table(summarise(sub, args.variants), f'{label}  ({len(sub)} targets)')
+    for div in ('div1', 'div2', 'div3', 'div4', 'edu', 'combined', 'other', 'explicit', 'his'):
+        sub = [x for x in all_rows if x['div'] == div or x['tag'] == div]
+        if sub:
+            print_table(summarise(sub, args.variants), f'{div} ({len(sub)} targets)')
+
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    with open(args.out + '.jsonl', 'w') as fh:
+        for r in all_rows:
+            fh.write(json.dumps(r) + '\n')
+    with open(args.out + '_summary.json', 'w') as fh:
+        json.dump({'contests': chosen, 'n_targets': len(all_rows), 'seed': SEED,
+                   'variants': stats, 'failed': failed}, fh, indent=1)
+    print(f'\nrows -> {args.out}.jsonl   summary -> {args.out}_summary.json')
+    if failed:
+        print(f'{len(failed)} contest(s) skipped: ' + ', '.join(str(f["contest"]) for f in failed))
+
+
+if __name__ == '__main__':
+    main()
