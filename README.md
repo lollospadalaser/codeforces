@@ -234,9 +234,22 @@ participants whose official internal delta is exactly 0, so their internal
 rating *is* the performance of their place (294 such anchors, contests
 1944/2113/2254/2276): MAE **47.4 → 21.9** with the calibration applied.
 
-Older rounds are not the same system: reproducing a pre-2016 contest gives
-~0-1% exact (e.g. 585/OCT-2015: median error −5; 500: +12), because the
-algorithm in force then was different. 2016-05 onward: 100% exact.
+### Eras: the algorithm changed, so the pipeline does too
+
+`cflib/eras.py` picks the parameters from the round's date (round id as a
+fallback) and `predict.py` prints which era it used:
+
+| rounds | formula | exact reproduction |
+|---|---|---|
+| before 2015-10-03 | old, never published | **not reproducible** (warned, indicative only) |
+| 2015-10-03 .. 10-24 | `/3`, one correction step `inc = trunc(-sum_top(d)/s)`, `s = round(4*sqrt(n))`, self **included** | 583: **97.8%**, 586: **97.1%**, 588: **98.0%** |
+| 2015-10-25 .. 2016-04-05 | `/2`, two-step correction, self **included** (pre-fix) | 590: 64%, 610: **94.7%** |
+| 2016-04-06 .. | `/2`, two-step, self **excluded** (blog/entry/44214) | 670/700/908/1151/1229/1305: **100%** |
+
+Before this, applying the modern formula to those rounds gave ~2% exact;
+`bench.py --contests 583 586 588 590 610 670 700` now measures **MAE 0.06**
+on pre-2016 rounds (was 21.8). The residual on the modern era is the
+undocumented adjustment described in `RESEARCH_hidden_layer.md`.
 
 ### Rated ranges (division limits)
 

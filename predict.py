@@ -135,6 +135,13 @@ def main():
         print(f"would-be place       : #{int(round(rec['place']))} among rated participants "
               f"({rec['place_method']}; standings coverage {rec['coverage']:.0%})")
     print(f"rating used          : {internal:.0f} (displayed {display}, {k} rated contest(s); {how})")
+    era = rec.get('era') or {}
+    if era:
+        print(f"rating formula era   : {era['name']} (/{era['divisor']}, self "
+              f"{'excluded' if era['self_excluded'] else 'included'}, {era['style']})")
+        if not era.get('supported'):
+            print(f"  !! {era.get('note')} -- numbers below are the closest era's, "
+                  f"not what Codeforces actually did")
     _lo, _hi = bands.rated_band(cid)
     if _lo or _hi is not None:
         _ok = (internal >= (_lo or 0)) and (_hi is None or internal < _hi)
@@ -166,6 +173,9 @@ def main():
         print(f"  field                : approx for now (exact k-fetch at "
               f"{ex['resolved']}/{ex['n_participants']}; run fetch_internals.py "
               f"--contest {cid} to continue)")
+    if not (rec.get('era') or {}).get('supported', True):
+        print("  caveat               : this round predates the published algorithm; the "
+              "estimate is indicative only")
     if rec.get('cal_n'):
         print(f"  calibration          : {rec['offset']:+.0f} pts from {rec['cal_n']} same-score "
               f"participants (median; p10 {rec['cal_p10']:+d} .. p90 {rec['cal_p90']:+d})")

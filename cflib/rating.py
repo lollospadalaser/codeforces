@@ -107,8 +107,12 @@ def need_for(ctx, own_rating, place, self_excluded=True):
     return left
 
 
-def _pipeline(rows, ctx=None, self_excluded=True):
-    """Full rating-change pipeline. rows: [{'handle','rank','internal'}]."""
+def _pipeline(rows, ctx=None, self_excluded=True, divisor=2, style='v2'):
+    """Full rating-change pipeline. rows: [{'handle','rank','internal'}].
+
+    divisor/style/self_excluded come from cflib.eras: the same algorithm except
+    for the /3 single-correction era (Oct 2015) and the pre-April-2016
+    self-inclusion bug."""
     n = len(rows)
     if n == 0:
         return {}, {'n': 0}
@@ -118,8 +122,17 @@ def _pipeline(rows, ctx=None, self_excluded=True):
     for r in rows:
         own = int(round(r['internal']))
         need = need_for(ctx, own, r['rank'], self_excluded)
-        per.append([r['handle'], own, trunc_div(need - own, 2), r['rank']])
+        per.append([r['handle'], own, trunc_div(need - own, divisor), r['rank']])
     per.sort(key=lambda t: (-t[1], t[3]))
+    if style == 'v1':
+        # Oct-2015 system: one correction step over the s highest-rated players,
+        # s = round(4*sqrt(n)) (not the later 4*round(sqrt(n))).
+        s = min(n, int(4 * math.sqrt(n) + 0.5))
+        inc = trunc_div(-sum(t[2] for t in per[:s]), s)
+        for t in per:
+            t[2] += inc
+        return {t[0]: t[2] for t in per}, {'n': n, 'inc1': inc, 'inc2': 0,
+                                           'top_k': s, 'style': 'v1'}
     total = sum(t[2] for t in per)
     inc1 = trunc_div(-total, n) - 1
     for t in per:
@@ -132,9 +145,9 @@ def _pipeline(rows, ctx=None, self_excluded=True):
     return {t[0]: t[2] for t in per}, {'n': n, 'inc1': inc1, 'inc2': inc2, 'top_k': zsc}
 
 
-def compute_deltas(rows, self_excluded=True):
+def compute_deltas(rows, self_excluded=True, divisor=2, style='v2'):
     """rows: [{'handle','rank','internal'}]. Returns ({handle: delta}, info)."""
-    return _pipeline(rows, self_excluded=self_excluded)
+    return _pipeline(rows, self_excluded=self_excluded, divisor=divisor, style=style)
 
 
 # ---------------------------------------------------------------- account ----
@@ -200,13 +213,13 @@ def simulate_delta(field_entries, place, own_internal, field_add=DEFAULT_FIELD_A
     }
 
 
-def calibrate_offset(ctx, inc_total, samples):
+def calibrate_offset(ctx, inc_total, samples, self_excluded=True, divisor=2):
     """samples: [{'internal', 'rank', 'd_true'}]. For each, model delta =
     trunc((need - internal)/2) + inc_total; returns stats of (d_true - model)."""
     vals = []
     for s in samples:
-        need = need_for(ctx, s['internal'], s['rank'])
-        d_model = trunc_div(int(round(need)) - int(round(s['internal'])), 2) + inc_total
+        need = need_for(ctx, s['internal'], s['rank'], self_excluded)
+        d_model = trunc_div(int(round(need)) - int(round(s['internal'])), divisor) + inc_total
         vals.append(s['d_true'] - d_model)
     if not vals:
         return None
@@ -222,7 +235,8 @@ def calibrate_offset(ctx, inc_total, samples):
     }
 
 
-def zero_move_rating(ctx, place, inc1, inc2, offset=0.0, self_excluded=True):
+def zero_move_rating(ctx, place, inc1, inc2, offset=0.0, self_excluded=True,
+                    divisor=2):
     """Rating R such that the final change (incl. corrections) is ~0:
     solve (need(R) - R)/2 + inc1 + inc2 + offset = 0 by fixed-point iteration,
     then a small integer sweep to absorb truncation."""
@@ -230,7 +244,7 @@ def zero_move_rating(ctx, place, inc1, inc2, offset=0.0, self_excluded=True):
 
     def delta_at(r):
         need = need_for(ctx, r, place, self_excluded)
-        return trunc_div(need - r, 2) + inc
+        return trunc_div(need - r, divisor) + inc
 
     R = 1500
     for _ in range(30):

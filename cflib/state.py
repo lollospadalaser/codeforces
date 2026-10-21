@@ -11,7 +11,7 @@ import json
 import os
 import time
 
-from . import api, bands, engine, internals, rating, scores
+from . import api, bands, engine, eras, internals, rating, scores
 
 STATE_VERSION = 3
 LUT_MAX = 8000
@@ -85,7 +85,11 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
     rec['coverage'] = round(cov, 4)
     if place is None:
         return rec
-    sim = engine.Sim(rc, place, 1500.0, field_add=field_add, overrides=overrides)
+    era = eras.era_for(cid, meta.get('startTimeSeconds'))
+    rec['era'] = {k: era[k] for k in ('name', 'divisor', 'self_excluded', 'style',
+                                      'supported', 'note')}
+    sim = engine.Sim(rc, place, 1500.0, field_add=field_add, overrides=overrides,
+                     era=era)
     cal = None
     offset = 0.0
     if do_calibrate:
@@ -116,7 +120,8 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
     if overrides is None and rc and t.get('update_ts') is not None:
         if internals.ktable_complete(rc, t):
             rows, unresolved = internals.exact_rows(rc, t, field_add)
-            ex_sim = engine.Sim(rc, place, 1500.0, field_add=field_add, rows=rows)
+            ex_sim = engine.Sim(rc, place, 1500.0, field_add=field_add, rows=rows,
+                                era=era)
             samples = internals.validation_samples(rc, t, field_add)
             val = ex_sim.calibrate(samples) if samples else None
             # The exact field still carries the modern-era residual (the hidden
@@ -177,7 +182,8 @@ def delta_from_record(rec, r, source=None):
         return None
     ri = int(round(r))
     need = lut[max(1, min(LUT_MAX, ri))]
-    return (rating.trunc_div(need - ri, 2) + base['inc1'] + base['inc2']
+    divisor = (base.get('era') or {}).get('divisor') or (rec.get('era') or {}).get('divisor') or 2
+    return (rating.trunc_div(need - ri, divisor) + base['inc1'] + base['inc2']
             + int(round(base.get('offset') or 0.0)))
 
 

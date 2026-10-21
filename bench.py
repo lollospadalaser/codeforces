@@ -34,7 +34,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cflib import api, internals, rating, state  # noqa: E402
+from cflib import api, eras, internals, rating, state  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUTDIR = os.path.join(HERE, 'out')
@@ -102,10 +102,14 @@ def pick_contests(args):
 # --------------------------------------------------------------------------- #
 # field construction + residual table
 # --------------------------------------------------------------------------- #
-def build_field(rc, mode, fa=0.0, ktable=None):
-    """mode: 'fast' | 'fast150' | 'exact' | 'pre2016' (self NOT excluded from the
-    seed - the pre-April-2016 official behaviour)."""
-    self_excluded = mode != 'pre2016'
+def build_field(rc, mode, fa=0.0, ktable=None, era=None):
+    """mode: 'fast' | 'fast50' | 'fast80' | 'fast150' | 'exact' | 'pre2016'.
+    'fast'/'exact' follow the contest's own era (cflib.eras); 'pre2016' forces
+    the self-inclusion variant for comparison."""
+    era = era or dict(name='v2b', divisor=2, self_excluded=True, style='v2', supported=True)
+    self_excluded = False if mode == 'pre2016' else era['self_excluded']
+    divisor = era['divisor']
+    style = era['style']
     if mode == 'exact':
         if ktable is None or not internals.ktable_complete(rc, ktable):
             return None
@@ -117,18 +121,22 @@ def build_field(rc, mode, fa=0.0, ktable=None):
     # competition ranks from contest.ratingChanges.
     rows = rating.lastmember_ranks(rows)
     ctx = rating.build_ctx(rows)
-    deltas, info = rating._pipeline(rows, ctx, self_excluded=self_excluded)
+    deltas, info = rating._pipeline(rows, ctx, self_excluded=self_excluded,
+                                    divisor=divisor, style=style)
     return rows, deltas, info, ctx
 
 
 class Mode:
     """One field mode: the delta model plus the residual table it implies."""
 
-    def __init__(self, mode, built, rc, sc, ktable=None):
+    def __init__(self, mode, built, rc, sc, ktable=None, era=None):
         rows, _deltas, info, ctx = built
         self.mode = mode
         self.ktable = ktable
-        self.self_excluded = mode != 'pre2016' 
+        era = era or dict(divisor=2, self_excluded=True, style='v2')
+        self.self_excluded = False if mode == 'pre2016' else era['self_excluded']
+        self.divisor = era['divisor']
+        self.style = era['style']
         self.info = info
         self.ctx = ctx
         self.inc = info['inc1'] + info['inc2']
@@ -164,7 +172,7 @@ class Mode:
 
     def _delta(self, own, place):
         need = rating.need_for(self.ctx, own, place, self.self_excluded)
-        return rating.trunc_div(int(round(need)) - int(round(own)), 2) + self.inc
+        return rating.trunc_div(int(round(need)) - int(round(own)), self.divisor) + self.inc
 
 
 def window_residual(peers, scores, score, windows=WINDOWS, min_n=20):
@@ -354,19 +362,20 @@ def run_contest(cid, tag, n_users, variants, rng, verbose=True):
             sc[members[0]['handle']] = (row.get('points'), row.get('penalty'))
     ktable = internals.load_ktable(cid)
     ts = meta.get('startTimeSeconds')
-    era = time.strftime('%Y-%m', time.gmtime(ts)) if ts else '?'
+    era_str = time.strftime('%Y-%m', time.gmtime(ts)) if ts else '?'
     div = division_of(meta.get('name'))
 
     modes = {}
     plan = [('fast', 0.0), ('fast50', 50.0), ('fast80', 80.0),
             ('fast150', 150.0), ('exact', 0.0)]
-    if era < '2016-04':      # the self-inclusion era (pre-April-2016 fix)
+    if era_str < '2016-04':  # the self-inclusion era (pre-April-2016 fix)
         plan.append(('pre2016', 0.0))
+    era = eras.era_for(cid, ts)
     for need, fa in plan:
-        built = build_field(rc, need, fa, ktable)
+        built = build_field(rc, need, fa, ktable, era)
         if built is None:
             continue
-        m = Mode(need, built, rc, sc, ktable)
+        m = Mode(need, built, rc, sc, ktable, era)
         m.res_scores = [p[0] for p in m.res_all]
         modes[need] = m
     if 'fast' not in modes or not modes['fast'].res:
@@ -384,7 +393,7 @@ def run_contest(cid, tag, n_users, variants, rng, verbose=True):
     for e in sample:
         h = e['handle']
         rec = {'contest': cid, 'handle': h, 'rank': base.rank[h],
-               'rating': e['oldRating'], 'score': sc[h][0], 'era': era,
+               'rating': e['oldRating'], 'score': sc[h][0], 'era': era_str,
                'div': div, 'tag': tag, 'd_true': e['newRating'] - e['oldRating']}
         for name in variants:
             mode, est = VARIANTS[name]
@@ -401,7 +410,7 @@ def run_contest(cid, tag, n_users, variants, rng, verbose=True):
             errs = [abs(x[name] - x['d_true']) for x in rows_out if name in x]
             if errs:
                 bits.append(f'{name}={statistics.mean(errs):.1f}')
-        print(f'[{cid:>5}] {div:<9} {era} n={len(rows_out):>3} modes={"+".join(modes)} '
+        print(f'[{cid:>5}] {div:<9} {era_str} n={len(rows_out):>3} modes={"+".join(modes)} '
               + ' '.join(bits), flush=True)
     return rows_out
 

@@ -8,7 +8,12 @@ from . import matching, rating
 
 
 class Sim:
-    def __init__(self, rc, place, self_rating, field_add=0.0, rows=None, overrides=None):
+    def __init__(self, rc, place, self_rating, field_add=0.0, rows=None,
+                 overrides=None, era=None):
+        # era: cflib.eras.era_for(...); determines /2 vs /3, self inclusion and
+        # the correction style. Defaults to the current system.
+        self.era = era or dict(name='v2b', divisor=2, self_excluded=True,
+                               style='v2', supported=True)
         if rows is None:
             rows = rating.internals_from_ratingchanges(rc, field_add, overrides)
         else:
@@ -16,16 +21,19 @@ class Sim:
         rows.append({'handle': '__self__', 'rank': place, 'internal': self_rating})
         self.rows = rows
         self.ctx = rating.build_ctx(self.rows)
-        self.deltas, self.info = rating._pipeline(self.rows, self.ctx)
+        self.deltas, self.info = rating._pipeline(
+            self.rows, self.ctx, self_excluded=self.era['self_excluded'],
+            divisor=self.era['divisor'], style=self.era['style'])
         self.place = place
         self.self_rating = self_rating
         self.inc_total = self.info['inc1'] + self.info['inc2']
 
     def need(self, r):
-        return rating.need_for(self.ctx, r, self.place)
+        return rating.need_for(self.ctx, r, self.place, self.era['self_excluded'])
 
     def delta_at(self, r, offset=0.0):
-        return (rating.trunc_div(int(round(self.need(r))) - int(round(r)), 2)
+        return (rating.trunc_div(int(round(self.need(r))) - int(round(r)),
+                                 self.era['divisor'])
                 + self.inc_total + int(round(offset)))
 
     def raw_delta(self):
@@ -33,10 +41,14 @@ class Sim:
 
     def zero_move(self, offset=0.0):
         return rating.zero_move_rating(self.ctx, self.place,
-                                       self.info['inc1'], self.info['inc2'], offset)
+                                       self.info['inc1'], self.info['inc2'], offset,
+                                       self_excluded=self.era['self_excluded'],
+                                       divisor=self.era['divisor'])
 
     def calibrate(self, samples):
-        return rating.calibrate_offset(self.ctx, self.inc_total, samples)
+        return rating.calibrate_offset(self.ctx, self.inc_total, samples,
+                                       self_excluded=self.era['self_excluded'],
+                                       divisor=self.era['divisor'])
 
 
 def calibrate_for(sim, rc, standings, result, max_cal=120):
