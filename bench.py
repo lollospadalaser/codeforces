@@ -124,9 +124,10 @@ def build_field(rc, mode, fa=0.0, ktable=None):
 class Mode:
     """One field mode: the delta model plus the residual table it implies."""
 
-    def __init__(self, mode, built, rc, sc):
+    def __init__(self, mode, built, rc, sc, ktable=None):
         rows, _deltas, info, ctx = built
         self.mode = mode
+        self.ktable = ktable
         self.self_excluded = mode != 'pre2016' 
         self.info = info
         self.ctx = ctx
@@ -135,14 +136,24 @@ class Mode:
         self.internal = {r['handle']: r['internal'] for r in rows}
         # residual table over established, scored participants (exact truth)
         self.res = {}
+        self.res_all_peers = {}
         for e in rc:
             h, old = e['handle'], e['oldRating']
-            if old < 1400 or h not in self.rank:
+            if h not in self.rank or sc.get(h, (None,))[0] is None:
                 continue
-            if sc.get(h, (None,))[0] is None:
-                continue
-            self.res[h] = (e['newRating'] - old) - self._delta(self.internal[h], self.rank[h])
+            d_true = e['newRating'] - old
+            model = self._delta(self.internal[h], self.rank[h])
+            if old >= 1400:
+                self.res[h] = d_true - model          # ground truth, no API needed
+            # production-style set: with a resolved k the INTERNAL truth is known
+            # even for sub-1400 accounts (d_pub - promotion), so their residual
+            # can be used for calibration too - this is what gather_same_score does
+            if self.ktable is not None:
+                k = internals.resolve_k(e, self.ktable)
+                if k is not None:
+                    self.res_all_peers[h] = d_true - rating.PROMO.get(k + 1, 0) - model
         self.res_all = sorted((sc[h][0], r) for h, r in self.res.items())
+        self.res_every = sorted((sc[h][0], r) for h, r in self.res_all_peers.items())
         self.res_scores = [p[0] for p in self.res_all]
         self.res_rating = sorted((self.internal[h], r) for h, r in self.res.items())
         self.res_ratings = [p[0] for p in self.res_rating]
@@ -190,6 +201,17 @@ def est_window_wide(m, h, score):
     peers, scores = m.res_all, m.res_scores
     val, n = window_residual(peers, scores, score, windows=(200, 1000))
     return val if val is not None else m.global_median
+
+
+def est_window_all(m, h, score):
+    """Same-score window over EVERY resolvable participant (established truth or
+    k-resolved internal truth) - the production estimator."""
+    peers = m.res_every or m.res_all
+    scores = [p[0] for p in peers]
+    val, n = window_residual(peers, scores, score, windows=WINDOWS, min_n=20)
+    if val is not None:
+        return val
+    return statistics.median([p[1] for p in peers]) if peers else 0.0
 
 
 def est_window_narrow(m, h, score):
@@ -313,6 +335,8 @@ VARIANTS = {
     'pre2016_window':  ('pre2016', est_window),
     'exact_reg':       ('exact', est_reg),
     'exact_window_fb': ('exact', est_window_fallback),
+    'fast_window_all': ('fast', est_window_all),
+    'exact_window_all': ('exact', est_window_all),
 }
 
 
@@ -342,7 +366,7 @@ def run_contest(cid, tag, n_users, variants, rng, verbose=True):
         built = build_field(rc, need, fa, ktable)
         if built is None:
             continue
-        m = Mode(need, built, rc, sc)
+        m = Mode(need, built, rc, sc, ktable)
         m.res_scores = [p[0] for p in m.res_all]
         modes[need] = m
     if 'fast' not in modes or not modes['fast'].res:

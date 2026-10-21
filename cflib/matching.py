@@ -54,8 +54,9 @@ def gather_same_score(result, rc_entries, standings_result, handle='lollospadala
         return [('score', w) for w in score_windows]
 
     chosen = None
+    fallback = None
     for kind, w in windows():
-        cands = []
+        cands_all, cands_est = [], []
         for h, entry in by_h.items():
             if h == handle or h not in known:
                 continue
@@ -71,11 +72,23 @@ def gather_same_score(result, rc_entries, standings_result, handle='lollospadala
                     continue
                 closeness = abs(float(pts) - mine[0])
             d_pub = entry['newRating'] - entry['oldRating']
-            cands.append((closeness, h, entry, d_pub))
-        cands.sort(key=lambda c: c[0])
-        chosen = (kind, w, cands)
-        if len(cands) >= 30:
+            cands_all.append((closeness, h, entry, d_pub))
+            # established accounts have displayed == internal, so their residual
+            # is exact ground truth; measured MAE 1.6 vs 2.0/3.2 when ramping
+            # accounts (whose internal needs a reconstruction) are mixed in.
+            if entry['oldRating'] >= 1400:
+                cands_est.append((closeness, h, entry, d_pub))
+        cands_all.sort(key=lambda c: c[0])
+        cands_est.sort(key=lambda c: c[0])
+        if cands_all:
+            fallback = (kind, w, cands_all)   # last resort: closest window had peers
+        if len(cands_est) >= 15:
+            chosen = (kind, w, cands_est)
             break
+        if len(cands_all) >= 30:
+            chosen = (kind, w, cands_all)
+            break
+    chosen = chosen or fallback
     if chosen is None or not chosen[2]:
         return None
     kind, w, cands = chosen

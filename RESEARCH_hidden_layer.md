@@ -111,6 +111,46 @@ Two defects in the *validation* code (not the model) that exaggerated errors:
      CF-side post-round penalty/recalculation sweep; not reproducible.
   3. Everywhere else the residual is the usual hidden-layer dome.
 
+
+## Independent corroboration (2026-10-22)
+
+1. **The deflation floor is provably violated.** The published corrections bound
+   the mean delta from below: `inc1 = trunc(-sum/n) - 1` and `inc2 >= -10`, so a
+   round's mean internal delta cannot be below about -11. Measured on the 13
+   contests with a complete k-table (internal delta = displayed delta - PROMO[k+1]):
+
+   | contest | 1624 | 1720 | 1944 | 2113 | 2227 | 2236 | 2241 | 2244 | 2247 | 2248 | 2250 | 2254 | 2276 |
+   |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+   | mean internal delta | -25.9 | -12.7 | -14.4 | -15.5 | -20.2 | -20.8 | -21.5 | -20.5 | -15.3 | -13.6 | -16.5 | -22.7 | -16.6 |
+
+   13/13 violate the floor. So there is an **undocumented per-round negative
+   adjustment**, magnitude ~2-15 points of mean shift, on top of inc1/inc2.
+   Reproduce with `/tmp/cf_deflation2.py` logic (bench.py has the same residual tables).
+
+2. **An independent implementation reports the same thing.**
+   [blog/entry/154911](https://codeforces.com/blog/entry/154911) ("Inconsistencies
+   in Codeforces rating system.", 2025): *"Exact implementation of CF rating
+   system described in original blog yields systematic bias... all calculations
+   are done with True rating, which accounts for ramp-up offset"* — i.e. POSITIVE
+   bias with true internals, exactly our +6 on established users, and *"lots of
+   Codeforces rounds have mathematically impossible deflation"*. Same conclusion,
+   no mechanism identified; the author explicitly asks CF to confirm a hidden
+   mechanism. (Unanswered as of this writing.)
+
+3. Consequence for the tool: the adjustment cannot be derived from the published
+   formula, but it CAN be measured per contest from that contest's own official
+   deltas — which is exactly what the same-score calibration does. Measured on
+   44 contests / 2100 established-user targets (`bench.py`): pure formula MAE
+   4.32 -> **1.08** with the calibration (64% exact, 90% within +-1, 1.3% > 10).
+
+## Era note
+
+Pre-Nov-2015 rounds are a *different* algorithm, not a variant: toggling the
+April-2016 self-exclusion off (the `self_excluded=False` flag in cflib.rating)
+changes nothing measurable (2012-2014 MAE 20.8 -> 20.9 with/without). Bench
+`--contests 100 200 300 400 450 500 550 585` reproduces the gap (MAE 20-58
+uncorrected, 8-41 with calibration, vs 0.0-0.5 for 2015-12+).
+
 ## Tooling
 
 
