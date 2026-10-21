@@ -119,22 +119,23 @@ that handle. Later rounds only ever refetch accounts still inside their first
 their internal = displayed is fixed forever. Fetches are checkpointed
 (resumable; Ctrl-C is safe) and the k-tables live in `cache/k_<id>.json`.
 
-**The flow** (what the tools do): run normally first — you immediately get
-the fast rating/plots. Then:
+**The flow** (what the tools do): just run the script — you immediately get
+the fast rating/plots, then it fetches whatever k-histories are missing
+(hours on new contests; resumable, Ctrl-C safe), rewrites the outputs with
+the exact numbers and prints the difference. `--fast` skips the fetch for a
+quick approximate pass.
 
 ```bash
-.venv/bin/python fetch_internals.py --user lollospadalaser --since 2024-01-01
-# or per contest, chunked: fetch_internals.py --contest 2241 --limit 5000
-.venv/bin/python virtual_history.py --since 2024-01-01 --exact   # fetch + upgrade + diff in one go
+.venv/bin/python virtual_history.py --since 2024-01-01        # does everything
+.venv/bin/python virtual_history.py --since 2024-01-01 --fast # quick, approximate
+# or fetch per contest, chunked: fetch_internals.py --contest 2241 --limit 5000
 ```
 
 When a contest's k-table completes, every tool switches that contest to the
 exact field **automatically** on the next run (`predict.py` even recomputes
-cached results for you; `--force` does it immediately). `virtual_history.py
---exact` redraws the plots with the exact values (the fast curve stays as a
-dashed overlay) and prints the per-contest and final-rating difference.
-`predict.py --deep-field` is the same machinery as an explicit flag: it
-fetches the whole field of one contest on the spot and uses it (resumable).
+cached results for you; `--force` does it immediately). The run redraws the
+plots with the exact values (the fast curve stays as a dashed overlay) and
+prints the per-contest and final-rating difference.
 `exact_check.py --contest ID --fetch` then proves the whole stack: it
 compares every participant's real internal change against the simulation and
 prints the exact-match percentage.
@@ -195,10 +196,10 @@ Reproduction of official `contest.ratingChanges` with `verify.py`:
 | 1749 (Edu, 2022) | 12530 | −3..−6 for established users; −20..−25 for accounts with <6 rated contests left uncorrected* |
 | 2266 (Div.3, 2026) | 20851 | −1..−7 for established users* |
 
-\* the modern-era residual is the internal-vs-displayed rating gap: using the
-same-score calibration (method B) removes the bias at the level that matters
-for the prediction. `verify.py --deep 1749` shows the effect of correcting a
-sample (bias −20 → ±10 with only 41/12530 participants corrected).
+\* the modern-era residual is a small hidden adjustment in the official 2025+ system
+(detailed in `RESEARCH_hidden_layer.md`); with true internal ratings the model
+lands within a few points everywhere. `exact_check.py --contest ID` validates
+with the real internals once that contest's k-table is complete.
 
 On the newest contest (2241), three independent estimates of the performance
 of the same virtual result **agreed within 7 points**: the calibrated
@@ -207,6 +208,48 @@ participants = 1475, and a direct score-match cross-check = 1474.
 
 Typical envelope: **±10-20 rating points** for both performance and rating
 change on modern contests; better on older ones.
+
+### Is the same-score calibration worth it? (measured)
+
+The tool adds a median residual measured on real participants who scored ~the
+same as you. Measured against official data (predicted delta vs official
+delta, established participants, 250 sampled targets per contest):
+
+| setup | contests | mean delta MAE |
+|---|---|---|
+| fast field, pure formula | 908/1119/1305/1397/1624/1720/1944/2038/2113/2266 | 3.30 |
+| fast field + same-score calibration | same | **0.91** |
+| fast field + oracle field-wide bias | same | 1.79 |
+| exact internals, pure formula | 13 contests, 2022-2026 | 11.81 |
+| exact internals + field-wide bias | same | 3.49 |
+| exact internals + same-score calibration | same | **2.26** |
+
+Two conclusions baked into the code: the local same-score window beats a
+global bias (the residual varies with rating), and the calibration must run
+**in the exact pass too** — the exact field still carries the hidden-layer
+residual, which is large in recent rounds (measured −5..−29 points).
+
+Performance accuracy, checked on the only exact ground truth that exists —
+participants whose official internal delta is exactly 0, so their internal
+rating *is* the performance of their place (294 such anchors, contests
+1944/2113/2254/2276): MAE **47.4 → 21.9** with the calibration applied.
+
+Older rounds are not the same system: reproducing a pre-2016 contest gives
+~0-1% exact (e.g. 585/OCT-2015: median error −5; 500: +12), because the
+algorithm in force then was different. 2016-05 onward: 100% exact.
+
+### Rated ranges (division limits)
+
+Codeforces rates a round only inside a rating range: Div. 4 rounds rate
+below 1400, Div. 3 below 1600, the Div. 2 leg of a split round below 1900
+(the Div. 1 leg takes 1900+), a standalone Div. 2 below 2100, and
+combined/Div. 1 + Div. 2 rounds rate everyone. The tools derive each round's
+range automatically from its own rating changes (`cflib/bands.py`; cached in
+`cache/band_<id>.json`, manually overridable there). In the simulated career
+a virtual whose simulated rating sits outside the range is **not rated**:
+the rating is left unchanged, the entry is dropped from the rating plot and
+its delta shows as `unrated` — but its performance is still computed and
+plotted, and the would-be delta is kept in the CSV (`delta_if_rated`).
 
 ## Outputs of `virtual_history.py`
 
