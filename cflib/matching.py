@@ -83,6 +83,7 @@ def gather_same_score(result, rc_entries, standings_result, handle='lollospadala
     for closeness, h, entry, d_pub in cands[:max_n]:
         old = entry['oldRating']
         if old == 0:
+            k = 0                      # first rated contest, known for free
             internal = 1400.0
             shift = PROMO.get(1, 0)
         elif old < 1400:
