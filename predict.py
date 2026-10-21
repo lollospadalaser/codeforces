@@ -165,10 +165,16 @@ def main():
         print(f"  field                : exact internal ratings "
               f"({ex['n_participants']} participants resolved{vtxt})")
         f_ = rec.get('fast')
+        fl = rec.get('field') or {}
+        if fl:
+            qf, qe = fl.get('mae_fast'), fl.get('mae_exact')
+            qtxt = (f" (established-user MAE: exact {qe:.1f} vs approx {qf:.1f})"
+                    if qf is not None and qe is not None else '')
+            print(f"  field chosen         : {fl.get('chosen')}{qtxt}")
         if f_:
-            d_fast = state.delta_from_record(rec, internal, source='fast')
-            dtxt = (f" | delta {d_fast:+d} -> {delta_cal:+d}") if d_fast is not None else ''
-            print(f"  approx -> exact      : perf {f_['performance']} -> {perf}{dtxt}")
+            d_alt = state.delta_from_record(rec, internal, source='fast')
+            dtxt = (f" | delta {d_alt:+d} -> {delta_cal:+d}") if d_alt is not None else ''
+            print(f"  other field          : perf {f_['performance']} -> {perf}{dtxt}")
     elif ex.get('state') == 'partial':
         print(f"  field                : approx for now (exact k-fetch at "
               f"{ex['resolved']}/{ex['n_participants']}; run fetch_internals.py "
@@ -177,8 +183,11 @@ def main():
         print("  caveat               : this round predates the published algorithm; the "
               "estimate is indicative only")
     if rec.get('cal_n'):
+        band = ''
+        if rec.get('cal_p10') is not None and rec.get('cal_p90') is not None:
+            band = f"; p10 {rec['cal_p10']:+d} .. p90 {rec['cal_p90']:+d}"
         print(f"  calibration          : {rec['offset']:+.0f} pts from {rec['cal_n']} same-score "
-              f"participants (median; p10 {rec['cal_p10']:+d} .. p90 {rec['cal_p90']:+d})")
+              f"participants (median{band})")
     if k < 6:
         nxt = rating.display_after_round(display, k, delta_cal)
         print(f"  displayed rating would go {display} -> {nxt}"

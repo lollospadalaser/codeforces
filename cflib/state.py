@@ -51,6 +51,29 @@ def save_state(path, st):
     os.replace(tmp, path)
 
 
+def field_quality(sim, rc, era):
+    """Mean |official - model| delta over ESTABLISHED participants (oldRating
+    >= 1400: their displayed rating IS the internal one, so this is exact
+    ground truth and needs no k-table). Lower is a better field for this round.
+
+    Measured on 14 contests with complete k-tables, the exact-internals field
+    wins on 9 and loses badly on the 2020-2022 rounds (1397: 122.6 vs 24.4),
+    so the field is chosen per contest by this number instead of by date."""
+    by_h = {r['handle']: r for r in sim.rows}
+    errs = []
+    for e in rc:
+        if e['oldRating'] < 1400:
+            continue
+        r = by_h.get(e['handle'])
+        if r is None:
+            continue
+        need = rating.need_for(sim.ctx, r['internal'], r['rank'], era['self_excluded'])
+        d_model = rating.trunc_div(int(round(need)) - int(round(r['internal'])),
+                                   era['divisor']) + sim.inc_total
+        errs.append(abs((e['newRating'] - e['oldRating']) - d_model))
+    return (sum(errs) / len(errs)) if errs else None
+
+
 def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
                    overrides=None):
     """Full computation for one contest -> record dict (JSON-friendly)."""
@@ -137,6 +160,8 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
                 'inc1': rec['inc1'], 'inc2': rec['inc2'], 'offset': offset,
                 'need_lut': rec['need_lut'],
                 'cal_median': rec.get('cal_median'), 'cal_n': rec.get('cal_n'),
+                'cal_p10': rec.get('cal_p10'), 'cal_p90': rec.get('cal_p90'),
+                'mode': 'fast',
             }
             rec['performance'] = ex_sim.zero_move(offset_ex)
             rec['performance_raw'] = ex_sim.zero_move(0.0)
@@ -152,6 +177,26 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
                 rec['cal_p10'] = cal_ex['p10']
                 rec['cal_p90'] = cal_ex['p90']
             rec['need_lut'] = [ex_sim.need(r) for r in range(0, LUT_MAX + 1)]
+            # Which field does this round actually reward? Keep the loser under
+            # rec['other'] and make the better one canonical.
+            q_fast = field_quality(sim, rc, era)
+            q_exact = field_quality(ex_sim, rc, era)
+            use_fast = (q_fast is not None and q_exact is not None and q_fast < q_exact)
+            rec['field'] = {'chosen': 'fast' if use_fast else 'exact',
+                            'mae_fast': q_fast, 'mae_exact': q_exact}
+            if use_fast:
+                other = {kk: rec.get(kk) for kk in
+                         ('performance', 'performance_raw', 'performance_need',
+                          'inc1', 'inc2', 'offset', 'need_lut', 'cal_median',
+                          'cal_n', 'cal_p10', 'cal_p90')}
+                other['mode'] = 'exact'
+                for kk in ('performance', 'performance_raw', 'performance_need',
+                           'offset', 'need_lut', 'cal_median', 'cal_n',
+                           'cal_p10', 'cal_p90'):
+                    rec[kk] = rec['fast'].get(kk)
+                rec['inc1'], rec['inc2'] = rec['fast']['inc1'], rec['fast']['inc2']
+                rec['fast'] = dict(other)
+                rec['fast']['mode'] = 'exact'
             vstats = None
             if val and val.get('values'):
                 vals = val['values']
