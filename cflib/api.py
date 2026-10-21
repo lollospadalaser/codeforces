@@ -27,6 +27,33 @@ def _cache_path(key):
     return os.path.join(CACHE_DIR, safe + '.json')
 
 
+def _read_cache(path):
+    """Parsed cache entry, or None when the file is missing/empty/corrupt.
+
+    A truncated cache file is a normal accident (process killed mid-write, or
+    two runs sharing the cache dir), so it must read as a miss and be
+    refetched - never raise."""
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (ValueError, OSError):
+        return None
+
+
+def _write_cache(path, body):
+    """Atomic cache write: a partial file can never be observed by a reader."""
+    tmp = f'{path}.{os.getpid()}.tmp'
+    try:
+        with open(tmp, 'w') as fh:
+            json.dump(body, fh)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
 def _call(method, params=None, cache_key=None, ttl=None):
     """ttl: None = cache forever; seconds otherwise. Returns parsed JSON dict
     (including {'status': 'FAILED', ...} bodies, which are cached as markers)."""
@@ -37,8 +64,9 @@ def _call(method, params=None, cache_key=None, ttl=None):
     if os.path.exists(path):
         age = time.time() - os.path.getmtime(path)
         if ttl is None or age < ttl:
-            with open(path) as fh:
-                return json.load(fh)
+            cached = _read_cache(path)
+            if cached is not None:
+                return cached
     url = BASE + method + ('?' + urllib.parse.urlencode(params) if params else '')
     last_err = None
     for attempt in range(3):
@@ -50,8 +78,7 @@ def _call(method, params=None, cache_key=None, ttl=None):
             with urllib.request.urlopen(req, timeout=60) as resp:
                 body = json.loads(resp.read().decode('utf-8'))
             _last_call[0] = time.time()
-            with open(path, 'w') as fh:
-                json.dump(body, fh)
+            _write_cache(path, body)
             if body.get('status') == 'FAILED':
                 return body  # cached as a marker; callers interpret
             return body
