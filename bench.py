@@ -74,11 +74,9 @@ def his_contests(handle='lollospadalaser'):
 def pick_contests(args):
     if args.contests and args.contests[0] not in ('auto', 'his'):
         return [(int(c), 'explicit') for c in args.contests]
-    chosen = []
-    if not args.contests or args.contests[0] == 'auto':
-        chosen += [(c, 'his') for c in his_contests()]
     if args.contests and args.contests[0] == 'his':
-        return chosen
+        return [(c, 'his') for c in his_contests()]
+    chosen = [(c, 'his') for c in his_contests()]
     by_div = {}
     for c in api.contest_list() or []:
         if c.get('phase') != 'FINISHED' or c.get('id') is None:
@@ -110,7 +108,11 @@ def build_field(rc, mode, fa=0.0, ktable=None):
         rows, _ = internals.exact_rows(rc, ktable, fa)
     else:
         rows = rating.internals_from_ratingchanges(rc, field_add=fa)
-    ctx = rating.build_ctx(rating.lastmember_ranks([dict(r) for r in rows]))
+    # the official pipeline ranks participants by the LAST member of each tie run
+    # ([1,2,2,2,5] -> [1,4,4,4,5]); need_for() must be fed those ranks, not the
+    # competition ranks from contest.ratingChanges.
+    rows = rating.lastmember_ranks(rows)
+    ctx = rating.build_ctx(rows)
     deltas, info = rating._pipeline(rows, ctx)
     return rows, deltas, info, ctx
 
@@ -137,6 +139,11 @@ class Mode:
             self.res[h] = (e['newRating'] - old) - self._delta(self.internal[h], self.rank[h])
         self.res_all = sorted((sc[h][0], r) for h, r in self.res.items())
         self.res_scores = [p[0] for p in self.res_all]
+        self.res_rating = sorted((self.internal[h], r) for h, r in self.res.items())
+        self.res_ratings = [p[0] for p in self.res_rating]
+        self.res_places = sorted((self.rank[h], r) for h, r in self.res.items())
+        self.res_place_keys = [p[0] for p in self.res_places]
+        self.n_participants = max(self.rank.values()) if self.rank else 0
         self.global_median = statistics.median(list(self.res.values())) if self.res else 0.0
 
     def _delta(self, own, place):
@@ -186,12 +193,45 @@ def est_window_narrow(m, h, score):
     return val if val is not None else m.global_median
 
 
+def _rating_window(m, rating, window):
+    lo = bisect.bisect_left(m.res_ratings, rating - window)
+    hi = bisect.bisect_right(m.res_ratings, rating + window)
+    return m.res_rating[lo:hi]
+
+
+def est_rating_local(m, h, score):
+    """Residual as a function of the target's own rating (the bias is smooth in
+    rating, and 1400-1600 differs from 1800+ by several points)."""
+    rating = m.internal[h]
+    for w in (100, 200, 400):
+        block = _rating_window(m, rating, w)
+        if len(block) >= 30:
+            return statistics.median([b[1] for b in block])
+    return m.global_median
+
+
+def est_2d(m, h, score):
+    """Local median in (rating, place): the residual depends on both."""
+    rating, place = m.internal[h], m.rank[h]
+    for rw, pw in ((100, 0.05), (200, 0.10), (400, 0.25)):
+        lo = bisect.bisect_left(m.res_ratings, rating - rw)
+        hi = bisect.bisect_right(m.res_ratings, rating + rw)
+        band = {ph for ph, _ in m.res_rating[lo:hi]}
+        span = max(20.0, pw * m.n_participants)
+        vals = [r for p, r in m.res.items() if p in band and abs(m.rank[p] - place) <= span]
+        if len(vals) >= 30:
+            return statistics.median(vals)
+    return est_rating_local(m, h, score)
+
+
 VARIANTS = {
     'raw_pure':        ('fast', est_pure),
     'fast_global':     ('fast', est_global),
     'fast_window':     ('fast', est_window),
     'fast_window_wide': ('fast', est_window_wide),
     'fast_window_narrow': ('fast', est_window_narrow),
+    'fast_rating_local': ('fast', est_rating_local),
+    'fast_2d':         ('fast', est_2d),
     'fast150_pure':    ('fast150', est_pure),
     'fast150_window':  ('fast150', est_window),
     'exact_pure':      ('exact', est_pure),
@@ -289,6 +329,26 @@ def print_table(stats, title):
               f'{s["bias"]:>+7.2f} {s["p90"]:>5}')
 
 
+def print_paired(all_rows, variants, baseline='fast_window'):
+    """Same-targets comparison: every variant vs the baseline, only on the rows
+    where both exist (otherwise n differs and the MAE isn't comparable)."""
+    base = [x for x in all_rows if baseline in x]
+    if not base:
+        return
+    print(f'\n--- paired vs {baseline} (identical targets) ---')
+    print(f'{"variant":<22} {"n":>6} {"its MAE":>9} {"base MAE":>9} {"winner":>8}')
+    for name in variants:
+        if name == baseline:
+            continue
+        sub = [x for x in base if name in x]
+        if len(sub) < 20:
+            continue
+        a = statistics.mean(abs(x[name] - x['d_true']) for x in sub)
+        b = statistics.mean(abs(x[baseline] - x['d_true']) for x in sub)
+        print(f'{name:<22} {len(sub):>6} {a:>9.2f} {b:>9.2f} '
+              f'{"this" if a < b else baseline:>8}')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--contests', nargs='*', default=['auto'],
@@ -325,6 +385,7 @@ def main():
         sys.exit('no results')
     stats = summarise(all_rows, args.variants)
     print_table(stats, f'all contests ({len(all_rows)} targets, {time.time()-t0:.0f}s)')
+    print_paired(all_rows, args.variants)
     # era split: the 2015/2016 regime change and the 2020 new-account change
     for label, pred in (('era >= 2020-06 (new-account scheme)', lambda x: x['era'] >= '2020-06'),
                         ('era 2016-05 .. 2020-05', lambda x: '2016-05' <= x['era'] < '2020-06'),
