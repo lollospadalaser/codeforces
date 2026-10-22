@@ -147,11 +147,27 @@ def user_rating_cached(handle, require_fresh_after=None):
 
 
 def user_status(handle, count=10000, ttl=600, from_=1):
+    """Submissions, newest first. A response that is SHORTER than what is
+    already cached is treated as truncation, not as truth: submissions only
+    accumulate, and Codeforces has returned short pages while the API was
+    degraded (77 of 802), which silently wiped virtual contests."""
     params = {'handle': handle, 'count': count}
     if from_ and from_ > 1:
         params['from'] = from_
+    key = 'user.status__' + '_'.join(f'{k}={v}' for k, v in sorted(params.items()))
+    path = _cache_path(key)
+    before = _read_cache(path) if os.path.exists(path) else None
     r = _call('user.status', params, ttl=ttl)
-    return r.get('result') or []
+    fresh = r.get('result') or []
+    old = (before or {}).get('result') or []
+    if len(fresh) < len(old):
+        return old                      # keep the longer, richer history
+    if fresh and old and len(fresh) > len(old):
+        merged = {s.get('id'): s for s in old}
+        merged.update({s.get('id'): s for s in fresh})
+        fresh = sorted(merged.values(), key=lambda s: s.get('id') or 0, reverse=True)
+        _write_cache(path, dict(r, result=fresh))
+    return fresh
 
 
 def problemset_problems(ttl=24 * 3600):

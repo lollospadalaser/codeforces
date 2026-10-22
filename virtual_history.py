@@ -275,6 +275,15 @@ def main():
     st['handle'] = args.handle
 
     now = time.time()
+    # the cached state knows every round already computed; api.virtual_contests
+    # can miss some when the submission history is truncated or very old, so
+    # union the two instead of silently dropping rounds from the career chain
+    known = {cid: rec for cid, rec in st['rows'].items() if rec.get('performance') is not None}
+    have = {v['contestId'] for v in vcs}
+    for cid, rec in known.items():
+        if int(cid) not in have:
+            vcs.append({'contestId': int(cid), 'start_ts': rec.get('date_ts') or 0, 'n_subs': rec.get('n_subs')})
+    vcs.sort(key=lambda v: v['start_ts'])
     rows = []
     n_new = 0
     for v in vcs:

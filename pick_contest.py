@@ -158,8 +158,14 @@ def solved_index(handle, refresh=False, verbose=True):
             print('new submissions found -> refreshing the solved index', file=sys.stderr)
     solved, max_id, n = _full_pull(handle)
     st = state()
+    same_handle = st.get('handle') == handle
+    # a solved contest is permanent (a submission history can come back
+    # truncated from a degraded API; solving is not un-done), so this index only
+    # ever grows
+    merged = set(st.get('solved') or []) if same_handle else set()
+    merged |= solved
     st.update({'version': STATE_VERSION, 'handle': handle,
-               'solved': sorted(solved), 'max_submission_id': max_id,
+               'solved': sorted(merged), 'max_submission_id': max_id,
                'n_submissions': n,
                'built_at': datetime.datetime.now(datetime.timezone.utc)
                .isoformat(timespec='seconds')})
