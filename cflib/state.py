@@ -85,6 +85,14 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
         return {'contestId': cid, 'name': meta.get('name', f'contest {cid}'),
                 'type': meta.get('type'), 'graded': False, 'api_error': True,
                 'note': f'rating data unavailable: {type(exc).__name__}'}
+    # A real Codeforces round always has hundreds/thousands of rating changes.
+    # A handful means the API is degraded (seen: Round 961 served 5 rows and no
+    # standings), and any performance computed from that field is fiction.
+    if rc is not None and len(rc) < 100:
+        return {'contestId': cid, 'name': meta.get('name', f'contest {cid}'),
+                'type': meta.get('type'), 'graded': False, 'api_degraded': True,
+                'note': f'only {len(rc)} rating changes returned - Codeforces data '
+                        f'degraded, no reliable field'}
     result = scores.virtual_result(cid, handle, standings)
     rec = {
         'contestId': cid,
@@ -257,9 +265,15 @@ def chain(rows, start=None, source=None):
     cursor = st
     for r in chain_rows:
         d = delta_from_record(r, cursor, source=source)
-        r['band'] = list(bands.rated_band(r['contestId'])) if r.get('contestId') else [0, None]
-        lo, hi = r['band']
-        r['rated'] = ((lo or 0) <= cursor) and (hi is None or cursor < hi)
+        lo, hi = bands.rated_band(r['contestId']) if r.get('contestId') else (0, None)
+        r['band'] = [lo, hi]
+        if lo is None:
+            # unknown range (degraded API, unparseable name): keep the contest
+            # rated rather than silently deleting it from the career
+            r['rated'] = True
+            r['band_unknown'] = True
+        else:
+            r['rated'] = (lo <= cursor) and (hi is None or cursor < hi)
         r['delta_sim'] = d if r['rated'] else 0
         r['delta_would'] = None if r['rated'] else d
         r['rating_before'] = cursor

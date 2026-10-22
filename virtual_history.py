@@ -161,7 +161,10 @@ def finalize(rows, args, outdir):
             lo, hi = r['band']
             would = (f", would have been {r['delta_would']:+d}"
                      if r.get('delta_would') is not None else '')
-            print(f"  {r['contestId']}: rated range {bands.fmt_band((lo, hi))}, "
+            unknown = r.get('band_unknown')
+            what = ('range unknown - Codeforces data unavailable'
+                    if unknown else f'rated range {bands.fmt_band((lo, hi))}')
+            print(f"  {r['contestId']}: {what}, "
                   f"your simulated rating {r['rating_before']:.0f}{would}")
     if chain_rows:
         print()
@@ -189,7 +192,9 @@ def finalize(rows, args, outdir):
         print()
         print('excluded from the series (unrated/gym, no rating data):')
         for r in ungraded:
-            print(f"  {r['contestId']} {r['name']} ({r['date'][:10]})")
+            why = r.get('note') or ('Codeforces data unavailable'
+                                    if r.get('api_error') else 'unrated/gym')
+            print(f"  {r['contestId']} {r['name']} ({r['date'][:10]}) - {why}")
 
 
 def main():
