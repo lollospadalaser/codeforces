@@ -154,7 +154,10 @@ uncorrected, 8-41 with calibration, vs 0.0-0.5 for 2015-12+).
 ## Tooling
 
 
-- `analyze_residual.py --contest <id> [--mode exact|dfield|display]` prints the
-  residual curve, per-k medians, totals vs promotions.
-- `fetch_internals.py` / `exact_check.py` build/validate k-tables.
-- k-tables: `cache/k_<id>.json`; standings view: `cache/standings_<id>.json`.
+- `bench.py --contests <id> --variants exact_pure exact_window fast_window` prints
+  the residual error of every model variant on that contest (this replaced the
+  one-off `analyze_residual.py` / `exact_check.py`, both removed).
+- `fetch_internals.py` builds/extends k-tables.
+- k-tables: `cache/k_<id>.json` (the only per-handle data kept; the old
+  `khist__*.json` cache was removed - the k-table answers the same question
+  offline).

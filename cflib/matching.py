@@ -12,8 +12,8 @@ internal rating and the promotion shift of that round.
 against these people - a few points in practice - and the result is applied
 as a small calibration offset to the predicted delta/performance.
 """
-from . import api
-from .rating import PROMO, internal_from_display
+from . import api, internals
+from .rating import PENDING, PROMO, internal_from_display
 
 
 def _mine_key(result):
@@ -44,6 +44,14 @@ def gather_same_score(result, rc_entries, standings_result, handle='lollospadala
         for m in (row['party'].get('members') or []):
             known[m['handle']] = (row.get('points'), row.get('penalty'))
     by_h = {e['handle']: e for e in rc_entries}
+    # the contest's k-table already holds every participant's rating-contest
+    # count, so peer internals can be recovered offline: no per-handle
+    # user.rating pull during calibration (that cache is 0.8 GB of files).
+    table = None
+    if rc_entries:
+        t = internals.load_ktable(rc_entries[0]['contestId'])
+        if t.get('update_ts') is not None:
+            table = t
     mine = _mine_key(result)
     if update_ts is None and rc_entries:
         update_ts = rc_entries[0].get('ratingUpdateTimeSeconds')
@@ -100,11 +108,18 @@ def gather_same_score(result, rc_entries, standings_result, handle='lollospadala
             internal = 1400.0
             shift = PROMO.get(1, 0)
         elif old < 1400:
-            k = _rated_before(h, update_ts)
-            if k is None:
-                continue
-            internal = float(internal_from_display(old, k))
-            shift = PROMO.get(min(k + 1, 99), 0)
+            k = internals.resolve_k(entry, table) if table is not None else None
+            if k is not None:
+                # PENDING[] is indexed by the adjusted slot, the promotion paid
+                # in the round by the raw count (see RESEARCH_hidden_layer.md)
+                internal = float(old) + PENDING.get(min(internals.slot_for(entry, table), 6), 0)
+                shift = PROMO.get(k + 1, 0)
+            else:
+                k = _rated_before(h, update_ts)
+                if k is None:
+                    continue
+                internal = float(internal_from_display(old, k))
+                shift = PROMO.get(min(k + 1, 99), 0)
         else:
             internal = float(old)
             shift = 0

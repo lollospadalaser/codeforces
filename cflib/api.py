@@ -85,6 +85,9 @@ def _call(method, params=None, cache_key=None, ttl=None):
         except urllib.error.HTTPError as exc:
             _last_call[0] = time.time()
             if 400 <= exc.code < 500 and exc.code != 429:
+                stale = _read_cache(path) if os.path.exists(path) else None
+                if stale is not None:
+                    return stale      # API refusing/down: serve the cached copy
                 raise ApiError(f'API call failed: {method} {params}: HTTP {exc.code}')
             last_err = exc
             time.sleep(1.5 * (attempt + 1))
@@ -92,6 +95,9 @@ def _call(method, params=None, cache_key=None, ttl=None):
             last_err = exc
             _last_call[0] = time.time()
             time.sleep(1.5 * (attempt + 1))
+    stale = _read_cache(path) if os.path.exists(path) else None
+    if stale is not None:
+        return stale              # offline: better a slightly old answer than a crash
     raise ApiError(f'API call failed: {method} {params}: {last_err}')
 
 
@@ -208,11 +214,11 @@ def contest_standings(cid):
 
 
 def rating_changes(cid):
-    """List of rating-change entries, or None if the contest is unrated/unknown."""
-    try:
-        r = _call('contest.ratingChanges', {'contestId': int(cid)})
-    except ApiError:
-        return None
+    """List of rating-change entries, or None when the contest is unrated.
+
+    A transport/API error propagates: "unrated" and "couldn't reach Codeforces"
+    must not be confused (that silently drops rounds or marks them ungraded)."""
+    r = _call('contest.ratingChanges', {'contestId': int(cid)})
     if r.get('status') != 'OK':
         return None
     return r.get('result') or []

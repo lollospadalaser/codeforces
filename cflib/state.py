@@ -78,8 +78,13 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
                    overrides=None):
     """Full computation for one contest -> record dict (JSON-friendly)."""
     meta = api.contest_meta(cid) or {}
-    rc = api.rating_changes(cid)
-    standings = api.contest_standings(cid)
+    try:
+        rc = api.rating_changes(cid)
+        standings = api.contest_standings(cid)
+    except Exception as exc:      # no cached copy and the API is unreachable
+        return {'contestId': cid, 'name': meta.get('name', f'contest {cid}'),
+                'type': meta.get('type'), 'graded': False, 'api_error': True,
+                'note': f'rating data unavailable: {type(exc).__name__}'}
     result = scores.virtual_result(cid, handle, standings)
     rec = {
         'contestId': cid,

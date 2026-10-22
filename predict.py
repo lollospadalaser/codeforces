@@ -80,6 +80,10 @@ def main():
 
     name = rec.get('name', f'contest {cid}')
     if not rec.get('graded'):
+        if rec.get('api_error'):
+            print(f'"{name}" ({cid}): Codeforces unreachable and nothing cached for this '
+                  f'contest — retry when the API is back.')
+            sys.exit(3)
         print(f'"{name}" ({cid}): no rating data — this contest is unrated (gym/mirror).')
         print('A rating-change simulation is impossible for unrated contests.')
         if rec.get('solved') is not None:

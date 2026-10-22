@@ -12,10 +12,41 @@ Three programs:
 | `virtual_history.py --since DATE` | all virtual contests since a date: performance series **and** simulated rating trajectory, CSV + plots |
 | `suggest_problems.py --since DATE` | unsolved problems from the rounds you virtually participated in, sorted by difficulty up to base rating + 400 |
 | `fetch_internals.py --user H --since DATE` | one-time k-history backfill that switches contests to **exact** internal ratings (hours for whole fields, resumable, cached forever) |
-| `exact_check.py --contest ID --fetch` | validates the exact field of a contest against every participant's real rating change |
+| `bench.py --contests ID` | measures predicted vs official deltas on that contest (exact-field validation) |
 | `verify.py` | validates the algorithm implementation against official `contest.ratingChanges` data |
 
 Everything is cached under `cache/` (safe to delete), outputs go to `out/`.
+
+### The default (and best measured) configuration
+
+`predict.py` / `virtual_history.py` always run the best pipeline found by
+measurement - there is no "better mode" left to ask for:
+
+1. **era** from the round date (`cflib/eras.py`): /3 + single correction for
+   Oct-2015, self-included until the April-2016 fix, current system after;
+   pre-Oct-2015 rounds are flagged as not reproducible;
+2. **internals**: exact k-table values when the contest's table is complete,
+   displayed ratings otherwise;
+3. **field**: exact vs displayed chosen **per contest** by which one reproduces
+   the round's own official deltas better (established users, exact truth);
+4. **calibration**: median residual of real same-score participants,
+   established accounts only (their displayed rating is their internal one).
+
+Measured on 2100 targets / 44 contests: **delta MAE 1.08**, 64% exact, 90.6%
+within +1, 98.7% within +10, worst over-prediction +6, worst under-prediction
+-74 (`bench.py`, seed 20261021).
+
+### What is kept on disk
+
+`cache/` holds only what these tools read: `contest.list`, the
+`contest.ratingChanges` / `contest.standings` / `contest.status` of the rounds
+in your history, their `k_<id>.json` k-tables, `band_<id>.json`,
+`problemset.problems` (problem ratings), your `user.info` / `user.status` /
+`user.rating`, and `out/pick_state.json` (solved contests + per-round rated
+flags for `pick_contest.py`). Everything else - 0.81 GB of per-handle
+`khist__*.json`, standings of 50 unrelated contests, 335 unrelated
+ratingChanges dumps, the one-off investigation scripts - was removed; any of it
+is re-fetched and re-cached on demand.
 
 ## Quick start
 
@@ -136,7 +167,7 @@ exact field **automatically** on the next run (`predict.py` even recomputes
 cached results for you; `--force` does it immediately). The run redraws the
 plots with the exact values (the fast curve stays as a dashed overlay) and
 prints the per-contest and final-rating difference.
-`exact_check.py --contest ID --fetch` then proves the whole stack: it
+`bench.py --contests ID --variants exact_window exact_pure` then proves the stack: it
 compares every participant's real internal change against the simulation and
 prints the exact-match percentage.
 
@@ -198,8 +229,8 @@ Reproduction of official `contest.ratingChanges` with `verify.py`:
 
 \* the modern-era residual is a small hidden adjustment in the official 2025+ system
 (detailed in `RESEARCH_hidden_layer.md`); with true internal ratings the model
-lands within a few points everywhere. `exact_check.py --contest ID` validates
-with the real internals once that contest's k-table is complete.
+lands within a few points everywhere. `bench.py --contests ID` validates a
+single contest with the real internals once its k-table is complete.
 
 On the newest contest (2241), three independent estimates of the performance
 of the same virtual result **agreed within 7 points**: the calibrated

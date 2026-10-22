@@ -46,7 +46,10 @@ def rated_band(cid, refresh=False):
             return d['lo'], d['hi']
         except Exception:
             pass
-    rc = api.rating_changes(cid)
+    try:
+        rc = api.rating_changes(cid)
+    except Exception:      # offline: the rated range is cosmetic, don't break the chain
+        return 0, None
     olds = sorted((e['oldRating'] for e in rc), reverse=True) if rc else []
     if not olds:
         return 0, None

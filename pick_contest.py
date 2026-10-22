@@ -92,7 +92,10 @@ def rated_round(cid):
     key = str(cid)
     if key in st['rated']:
         return st['rated'][key]
-    val = bool(api.rating_changes(cid))
+    try:
+        val = bool(api.rating_changes(cid))
+    except Exception:      # API unreachable: unknown, do not cache a verdict
+        return None
     st['rated'][key] = val
     _save_state(st)
     return val
@@ -253,11 +256,17 @@ def main():
         picked, checks = [], 0
         for c in order:
             if args.rated_only == 'on':
-                checks += 1
-                if not rated_round(c['id']):
+                verdict = rated_round(c['id'])
+                if verdict is False:
+                    checks += 1
                     if checks > args.max_checks:
-                        sys.exit(f'gave up after {args.max_checks} unchecked rounds')
+                        sys.exit(f'gave up after {args.max_checks} unrated rounds')
                     continue
+                # verdict None = could not ask Codeforces; keep the round rather
+                # than dropping it silently
+                if verdict is None and checks == 0:
+                    print('note: Codeforces unreachable - rated-ness not verified',
+                          file=sys.stderr)
             picked.append(c)
             if len(picked) >= args.count:
                 break

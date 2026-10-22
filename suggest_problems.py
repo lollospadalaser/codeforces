@@ -137,7 +137,7 @@ def main():
             if r > upper or (args.min is not None and r < args.min):
                 window_skipped += 1
                 continue
-            sugg.append((int(r), cid, idx, p.get('name') or '', p.get('tags') or []))
+            sugg.append((int(r), cid, idx, p.get('name') or ''))
 
     sugg.sort(key=lambda t: (t[0], t[1], t[2]))
     shown = sugg[:args.limit] if args.limit and args.limit > 0 else sugg
@@ -157,10 +157,9 @@ def main():
     print()
     if not shown:
         print('  (nothing left — nice, everything in range is done!)')
-    for r, cid, idx, name, tags in shown:
-        t = ('  # ' + ', '.join(tags)) if tags else ''
+    for r, cid, idx, name in shown:
         url = f'https://codeforces.com/contest/{cid}/problem/{idx}'
-        print(f'  {r:>4}  {cid}{idx:<3s} {name[:50]:50s}{t}  {url}')
+        print(f'  {r:>4}  {cid}{idx:<3s} {name[:50]:50s}  {url}')
     if len(shown) < len(sugg):
         print(f'  ... and {len(sugg) - len(shown)} more (use --limit 0 to print all)')
 
@@ -169,9 +168,9 @@ def main():
         csv_path = os.path.join(OUTDIR, 'suggested_problems.csv')
         with open(csv_path, 'w', newline='') as fh:
             wr = csv.writer(fh)
-            wr.writerow(['rating', 'contestId', 'index', 'name', 'tags', 'url'])
-            for r, cid, idx, name, tags in sugg:
-                wr.writerow([r, cid, idx, name, '; '.join(tags),
+            wr.writerow(['rating', 'contestId', 'index', 'name', 'url'])
+            for r, cid, idx, name in sugg:
+                wr.writerow([r, cid, idx, name,
                              f'https://codeforces.com/contest/{cid}/problem/{idx}'])
         print()
         print(f'csv: {csv_path}')
