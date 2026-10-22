@@ -165,8 +165,9 @@ quick approximate pass.
 When a contest's k-table completes, every tool switches that contest to the
 exact field **automatically** on the next run (`predict.py` even recomputes
 cached results for you; `--force` does it immediately). The run redraws the
-plots with the exact values (the fast curve stays as a dashed overlay) and
-prints the per-contest and final-rating difference.
+plots with the exact values and prints the per-contest values. The plots draw a
+single series: each contest already uses the field that measured better for it,
+so there is no second curve to overlay.
 `bench.py --contests ID --variants exact_window exact_pure` then proves the stack: it
 compares every participant's real internal change against the simulation and
 prints the exact-match percentage.

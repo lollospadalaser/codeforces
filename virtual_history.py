@@ -23,8 +23,7 @@ fast rating + plots are printed/written immediately. Then the missing
 k-histories of every graded contest's field are fetched (the long part: hours
 for big fields, resumable, permanently cached). Contests whose k-table
 completed are recomputed with true internal ratings, the plots/CSV are
-rewritten with the exact values (the fast curve stays as a dashed overlay)
-and the fast-vs-exact difference is printed. Without --exact the run stays
+rewritten with the exact values. Without --exact the run stays
 fully fast; exact numbers appear automatically once a contest's k-table is
 complete (fetch_internals.py builds them in the background).
 
@@ -71,21 +70,9 @@ def finalize(rows, args, outdir):
     chain_ids = {id(r) for r in chain_rows}
     ungraded = [r for r in rows if id(r) not in chain_ids]
 
-    # parallel chain over the fast approximations (for the diff display)
-    start_f = None
-    fast_by_cid = {}
-    chain_f = []
-    if any(r.get('fast') for r in rows):
-        def _fast_view(r):
-            m = dict(r)  # ALWAYS a copy: chains mutate the rows they walk
-            f = r.get('fast')
-            if f:
-                m.update({'performance': f['performance'], 'need_lut': f['need_lut'],
-                          'inc1': f['inc1'], 'inc2': f['inc2'],
-                          'offset': f.get('offset') or 0.0})
-            return m
-        start_f, chain_f = state.chain([_fast_view(r) for r in rows], start=args.start)
-        fast_by_cid = {r['contestId']: r for r in chain_f}
+    # One series only: every record already holds the field that was measured
+    # to be the better one for its contest (state.compute_record), so there is
+    # no second "approx vs exact" curve to draw any more.
 
     # outputs
     csv_path = os.path.join(outdir, 'virtual_history.csv')
@@ -96,10 +83,8 @@ def finalize(rows, args, outdir):
                      'performance_zero_move', 'performance_raw', 'perf_need',
                      'cal_median', 'cal_n', 'inc1', 'inc2',
                      'rated', 'rated_band', 'delta_if_rated',
-                     'rating_before', 'delta_sim', 'rating_after',
-                     'performance_fast', 'delta_fast', 'rating_after_fast'])
+                     'rating_before', 'delta_sim', 'rating_after'])
         for r in rows:
-            fr = fast_by_cid.get(r.get('contestId'))
             wr.writerow([r.get('contestId'), r.get('date'), r.get('name'), r.get('type'),
                          r.get('graded'), r.get('style'), r.get('solved'), r.get('penalty'),
                          r.get('score'), r.get('place'), r.get('place_method'), r.get('coverage'),
@@ -109,10 +94,7 @@ def finalize(rows, args, outdir):
                          (bands.fmt_band(r['band']) if r.get('band') else
                           ('' if r.get('delta_sim') is None else '0..inf')),
                          (r.get('delta_would') if r.get('delta_would') is not None else ''),
-                         r.get('rating_before'), r.get('delta_sim'), r.get('rating_after'),
-                         (fr.get('performance') if fr else ''),
-                         (fr.get('delta_sim') if fr else ''),
-                         (fr.get('rating_after') if fr else '')])
+                         r.get('rating_before'), r.get('delta_sim'), r.get('rating_after')])
     json_path = os.path.join(outdir, 'virtual_history.json')
     with open(json_path, 'w') as fh:
         json.dump({'handle': args.handle, 'since': args.since,
@@ -131,31 +113,19 @@ def finalize(rows, args, outdir):
             rating_series.append({'date': r['date_ts'], 'value': r['rating_after'],
                                   'label': str(r['contestId'])})
 
-    # dashed "approx (fast)" overlays: the full fast-only chain over all points
-    perf_extra = rating_extra = None
-    if chain_f and chain_rows:
-        perf_extra = [{'date': r['date_ts'], 'value': r['performance']}
-                      for r in chain_f]
-        rating_extra = ([{'date': chain_f[0]['date_ts'] - 1, 'value': start_f}]
-                        if start_f is not None else [])
-        rating_extra += [{'date': r['date_ts'], 'value': r['rating_after']}
-                         for r in chain_f
-                         if r.get('rated', True) and r.get('rating_after') is not None]
 
     if not args.no_plots:
         p1 = os.path.join(outdir, 'history_performance.png')
         ok1 = plotting.series_png(perf_series, p1, f'Virtual-contest performance '
-                                  f'({args.handle})', 'zero-move performance rating',
-                                  extra=perf_extra)
+                                  f'({args.handle})', 'zero-move performance rating')
         p2 = os.path.join(outdir, 'history_rating.png')
         ok2 = plotting.series_png(rating_series, p2, f'Simulated rating trajectory '
-                                  f'({args.handle})', 'rating (internal scale)',
-                                  extra=rating_extra)
+                                  f'({args.handle})', 'rating (internal scale)')
         print(f'png: {p1} ({ok1}) ; {p2} ({ok2})')
     html_path = plotting.report_html(
-        [('Performance (zero-move rating) per virtual contest', perf_series, perf_extra),
+        [('Performance (zero-move rating) per virtual contest', perf_series),
          ('Simulated rating trajectory (start = %s)' %
-          (f'{start:.0f}' if start is not None else 'n/a'), rating_series, rating_extra)],
+          (f'{start:.0f}' if start is not None else 'n/a'), rating_series)],
         os.path.join(outdir, 'history.html'),
         f'Codeforces virtual contests - {args.handle}')
     print(f'csv : {csv_path}')
@@ -197,26 +167,14 @@ def finalize(rows, args, outdir):
         print()
         print(f"simulated rating after the last virtual: {chain_rows[-1]['rating_after']:.0f}"
               f"  (chain start {start:.0f}; this is the base used by suggest_problems.py)")
-    if fast_by_cid:
-        n_exact = sum(1 for r in chain_rows
-                      if (r.get('exact') or {}).get('state') == 'complete')
+    chosen = [(r['contestId'], (r.get('field') or {}).get('chosen'))
+              for r in chain_rows if (r.get('field') or {}).get('chosen')]
+    if chosen:
+        n_exact = sum(1 for _, f in chosen if f == 'exact')
         print()
-        print(f'fast (approx field + calibration) vs exact (real internal ratings) '
-              f'- {n_exact}/{len(chain_rows)} graded contests exact:')
-        for r in chain_rows:
-            if not r.get('fast'):
-                continue
-            fr = fast_by_cid.get(r['contestId'])
-            if not fr or fr.get('delta_sim') is None:
-                continue
-            fd = f"{fr['delta_sim']:+d}" if fr.get('rated', True) else 'unrated'
-            ed = f"{r['delta_sim']:+d}" if r.get('rated', True) else 'unrated'
-            print(f"  {r['contestId']}: perf {r['fast']['performance']} -> {r['performance']}"
-                  f" | delta {fd} -> {ed}"
-                  f" | rating {fr['rating_after']:.0f} -> {r['rating_after']:.0f}")
-        if chain_f:
-            print(f"  final rating: fast {chain_f[-1]['rating_after']:.0f} -> "
-                  f"exact {chain_rows[-1]['rating_after']:.0f}")
+        print(f'field used: exact internal ratings for {n_exact}/{len(chosen)} rounds, '
+              f'displayed ratings for the rest (chosen per contest by which one '
+              f'reproduces that round\'s official deltas)')
     partial = [r for r in rows if (r.get('exact') or {}).get('state') == 'partial']
     if partial:
         print()
