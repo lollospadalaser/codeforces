@@ -251,6 +251,29 @@ Before this, applying the modern formula to those rounds gave ~2% exact;
 on pre-2016 rounds (was 21.8). The residual on the modern era is the
 undocumented adjustment described in `RESEARCH_hidden_layer.md`.
 
+### Pick a random round to practise
+
+`pick_contest.py` draws a round you have **never solved a problem in**:
+
+```
+pick_contest.py                              # random Div. 2 since 2019-01-01
+pick_contest.py --div div3 --since 2023-01-01
+pick_contest.py --div any --count 3 --seed 7
+pick_contest.py --list                       # the whole eligible pool
+```
+
+Rules: finished rounds only, starting on/after `--since` (default 2019-01-01),
+in the requested division, with zero accepted submissions from the handle (any
+verdict-OK submission counts, virtuals included), and **a Div. 2 pick is never a
+round that also had a Div. 1** - split legs and `Div. 1 + Div. 2` rounds are
+excluded by matching the round name. Educational rounds are their own series
+(`--div edu`), not Div. 2. Unrated rounds are checked lazily on the drawn
+candidates only, so a draw takes ~2 s; the submission list and every API answer
+are cached.
+
+Verified against the API: 0 of the 368 Div. 2 candidates since 2019-01-01 has a
+Div. 1 sibling within 3 days of it, and 141 shared rounds were excluded.
+
 ### Rated ranges (division limits)
 
 Codeforces rates a round only inside a rating range: Div. 4 rounds rate

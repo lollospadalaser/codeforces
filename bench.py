@@ -46,7 +46,11 @@ WINDOWS = (1, 5, 20, 50, 200, 1000)
 # contest selection
 # --------------------------------------------------------------------------- #
 def division_of(name):
+    """Educational rounds say "(Rated for Div. 2)" but are their own series, so
+    they are classified before the Div. 2 test."""
     n = name or ''
+    if 'Educational' in n:
+        return 'edu'
     if 'Div. 1 + Div. 2' in n or 'Div.1 + Div.2' in n:
         return 'combined'
     if 'Div. 4' in n:
@@ -57,8 +61,6 @@ def division_of(name):
         return 'div2'
     if 'Div. 1' in n and 'Div. 2' not in n:
         return 'div1'
-    if 'Educational' in n:
-        return 'edu'
     return 'other'
 
 
