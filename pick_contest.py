@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 """Pick a random Codeforces round to practice, from a date onward.
 
-Rules (as asked):
+Rules:
   * only rounds starting on/after --since (default 2019-01-01);
-  * only the requested division;
-  * only rounds where you have solved ZERO problems (any submission with
-    verdict OK counts, including virtual/practice ones);
-  * a Div. 2 pick is never a round that was also used for a Div. 1 - i.e. a
-    split round ("Codeforces Round NNN (Div. 1)" + "(Div. 2)") or a combined
-    "Div. 1 + Div. 2" round. Matching is by the round name before the bracket;
-  * unrated rounds (no contest.ratingChanges) are skipped by default.
+  * only the requested division (default: any);
+  * only rounds where you have solved ZERO problems (any verdict-OK submission
+    counts, practice/virtual included);
+  * a Div. 2 pick is never a round that was also used for a Div. 1 - split legs
+    ("Codeforces Round NNN (Div. 1)" + "(Div. 2)") and "Div. 1 + Div. 2" rounds
+    are excluded by matching the round name before the bracket;
+  * unrated rounds are skipped by default.
+
+Caching (out/pick_state.json): the solved-contest index is built with ONE
+user.status pull the first time; afterwards a single 100-submission probe per
+run detects new activity, and only if something new arrived is the index
+rebuilt. contest.list / contest.ratingChanges are cached by cflib.api.
 
 Examples
-  pick_contest.py                          # a random Div. 2 since 2019-01-01
-  pick_contest.py --div div3 --since 2023-01-01
-  pick_contest.py --div any --count 3
-  pick_contest.py --div div2 --since 2020-06-01 --rated-only off
+  pick_contest.py                          # random round of any division
+  pick_contest.py --div div2 --since 2020-01-01
+  pick_contest.py --div div3 div4 --count 3
+  pick_contest.py --list                   # the whole eligible pool
+  pick_contest.py --refresh                # rebuild the local index
 """
 import argparse
 import datetime
@@ -27,13 +33,10 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cflib import api  # noqa: E402
 
-DIV_TOKENS = {
-    'div1': 'Div. 1',
-    'div2': 'Div. 2',
-    'div3': 'Div. 3',
-    'div4': 'Div. 4',
-    'edu': 'Educational',
-}
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUTDIR = os.path.join(HERE, 'out')
+STATE_PATH = os.path.join(OUTDIR, 'pick_state.json')
+STATE_VERSION = 1
 
 
 def division_of(name):
@@ -56,8 +59,8 @@ def division_of(name):
 
 
 def base_name(name):
-    """'Codeforces Round 1114 (Div. 3)' -> 'Codeforces Round 1114'.
-    Two legs of one split round share this base."""
+    """'Codeforces Round 1114 (Div. 3)' -> 'codeforces round 1114'. The two legs
+    of one split round share this base."""
     return (name or '').split('(')[0].strip().lower()
 
 
@@ -65,36 +68,115 @@ def parse_date(s):
     return datetime.datetime.strptime(s, '%Y-%m-%d').replace(tzinfo=datetime.timezone.utc)
 
 
-def solved_contests(handle):
-    """contest ids where the handle has at least one accepted submission."""
-    done, from_ = set(), 1
+# --------------------------------------------------------------------------- #
+# cached solved-contest index
+# --------------------------------------------------------------------------- #
+_STATE = None
+
+
+def state():
+    """Lazily loaded, module-wide cache: solved contests + per-round rated flag."""
+    global _STATE
+    if _STATE is None:
+        _STATE = _load_state() or {'version': STATE_VERSION, 'handle': None,
+                                   'solved': [], 'rated': {},
+                                   'max_submission_id': 0}
+    _STATE.setdefault('rated', {})
+    return _STATE
+
+
+def rated_round(cid):
+    """Is this round rated? Fetched once per contest and remembered forever -
+    one API call per contest in the tool's lifetime, never again."""
+    st = state()
+    key = str(cid)
+    if key in st['rated']:
+        return st['rated'][key]
+    val = bool(api.rating_changes(cid))
+    st['rated'][key] = val
+    _save_state(st)
+    return val
+
+
+def _load_state():
+    try:
+        with open(STATE_PATH) as fh:
+            st = json.load(fh)
+        if st.get('version') == STATE_VERSION:
+            return st
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _save_state(st):
+    os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+    tmp = STATE_PATH + '.tmp'
+    with open(tmp, 'w') as fh:
+        json.dump(st, fh, separators=(',', ':'))
+    os.replace(tmp, STATE_PATH)
+
+
+def _full_pull(handle):
+    """All submissions (paged), reduced to the solved-contest index."""
+    solved, max_id, n, from_ = set(), 0, 0, 1
     while True:
-        chunk = api.user_status(handle, count=10000, from_=from_, ttl=24 * 3600)
+        chunk = api.user_status(handle, count=10000, from_=from_, ttl=7 * 24 * 3600)
         if not chunk:
             break
+        n += len(chunk)
         for s in chunk:
+            max_id = max(max_id, s.get('id') or 0)
             if s.get('verdict') == 'OK' and s.get('contestId'):
-                done.add(s['contestId'])
+                solved.add(s['contestId'])
         if len(chunk) < 10000:
             break
         from_ += 10000
-    return done
+    return solved, max_id, n
 
 
-def candidates(divisions, since, handle, verbose=True):
-    """All finished rounds on/after `since` in the wanted divisions where the
-    handle has no accepted submission. The (slow, per-contest) rated check is
-    done later, only on the rounds actually drawn."""
+def solved_index(handle, refresh=False, verbose=True):
+    """Set of contest ids with at least one accepted submission.
+
+    One full pull the first time; afterwards a 100-submission probe (the API
+    returns newest first) says whether anything new happened. Only when a new
+    submission exists is the index rebuilt."""
+    st = None if refresh else state()
+    if st and st.get('handle') == handle:
+        probe = api.user_status(handle, count=100, from_=1, ttl=300)
+        newest = max((s.get('id') or 0) for s in probe) if probe else 0
+        if newest <= st.get('max_submission_id', 0):
+            if verbose:
+                print(f'local index: {len(st["solved"])} solved contests '
+                      f'(built {st.get("built_at", "?")[:10]}, no new submissions)',
+                      file=sys.stderr)
+            return set(st['solved'])
+        if verbose:
+            print('new submissions found -> refreshing the solved index', file=sys.stderr)
+    solved, max_id, n = _full_pull(handle)
+    st = state()
+    st.update({'version': STATE_VERSION, 'handle': handle,
+               'solved': sorted(solved), 'max_submission_id': max_id,
+               'n_submissions': n,
+               'built_at': datetime.datetime.now(datetime.timezone.utc)
+               .isoformat(timespec='seconds')})
+    _save_state(st)
+    if verbose:
+        print(f'pulled {n} submissions once -> {len(solved)} solved contests '
+              f'(cached in {os.path.relpath(STATE_PATH, HERE)})', file=sys.stderr)
+    return solved
+
+
+# --------------------------------------------------------------------------- #
+# pool
+# --------------------------------------------------------------------------- #
+def candidates(divisions, since, handle, refresh=False, verbose=True):
     contests = [c for c in api.contest_list()
                 if c.get('phase') == 'FINISHED' and c.get('startTimeSeconds')]
     contests.sort(key=lambda c: c['startTimeSeconds'])
-
     bases_with_div1 = {base_name(c['name']) for c in contests
                        if division_of(c['name']) in ('div1', 'combined')}
-    solved = solved_contests(handle)
-    if verbose:
-        print(f'{len(contests)} finished contests; you have accepted solutions in '
-              f'{len(solved)} of them', file=sys.stderr)
+    solved = solved_index(handle, refresh=refresh, verbose=verbose)
 
     out, dropped = [], {'date': 0, 'division': 0, 'solved': 0, 'shared': 0}
     for c in contests:
@@ -108,7 +190,7 @@ def candidates(divisions, since, handle, verbose=True):
         if c['id'] in solved:
             dropped['solved'] += 1
             continue
-        # "a random div2 must not be a round that was also used for a div1"
+        # a Div. 2 draw must never be a round that also ran a Div. 1
         if div == 'div2' and base_name(c['name']) in bases_with_div1:
             dropped['shared'] += 1
             continue
@@ -130,23 +212,33 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--handle', default='lollospadalaser')
-    ap.add_argument('--div', nargs='+', default=['div2'],
-                    choices=['div1', 'div2', 'div3', 'div4', 'edu', 'combined', 'any'],
-                    help='division(s) to draw from (default div2)')
+    ap.add_argument('--div', nargs='+', default=['any'],
+                    choices=['div1', 'div2', 'div3', 'div4', 'edu', 'combined',
+                             'other', 'any'],
+                    help='division(s) to draw from (default: any)')
     ap.add_argument('--since', default='2019-01-01', help='earliest date, YYYY-MM-DD')
     ap.add_argument('--count', type=int, default=1, help='how many different rounds')
     ap.add_argument('--rated-only', default='on', choices=['on', 'off'],
                     help='skip rounds without rating changes (unrated)')
     ap.add_argument('--seed', type=int, default=None, help='reproducible draw')
+    ap.add_argument('--refresh', action='store_true',
+                    help='ignore the local solved-contest index and pull again')
     ap.add_argument('--max-checks', type=int, default=60,
                     help='how many drawn rounds to check for rated-ness before giving up')
     ap.add_argument('--list', action='store_true', help='show every eligible round, no draw')
     ap.add_argument('--json', action='store_true')
     args = ap.parse_args()
 
-    divs = [] if 'any' in args.div else args.div
+    # 'any' covers every real rated series; 'other' (ICPC finals, marathons,
+    # special rounds) is ~40% unrated, so it must be asked for explicitly.
+    if 'any' in args.div:
+        divs = ['div1', 'div2', 'div3', 'div4', 'edu', 'combined']
+        if 'other' in args.div:
+            divs.append('other')
+    else:
+        divs = args.div
     since = parse_date(args.since)
-    pool = candidates(divs, since, args.handle)
+    pool = candidates(divs, since, args.handle, refresh=args.refresh)
 
     if not pool:
         sys.exit('no eligible round - loosen --since/--div or check the handle')
@@ -155,30 +247,37 @@ def main():
         picked = pool
     else:
         # draw without replacement, checking "is this round rated?" only on the
-        # drawn candidates (one cached API call each) instead of on all ~200
+        # drawn candidates (one cached API call each) instead of on all of them
         order = pool[:]
         rng.shuffle(order)
-        picked, unchecked = [], 0
+        picked, checks = [], 0
         for c in order:
             if args.rated_only == 'on':
-                unchecked += 1
-                if not api.rating_changes(c['id']):
+                checks += 1
+                if not rated_round(c['id']):
+                    if checks > args.max_checks:
+                        sys.exit(f'gave up after {args.max_checks} unchecked rounds')
                     continue
-                if unchecked > args.max_checks:
-                    sys.exit(f'gave up after checking {args.max_checks} rounds - too many unrated')
             picked.append(c)
             if len(picked) >= args.count:
                 break
 
+    by_div = {}
+    for c in pool:
+        d = division_of(c['name'])
+        by_div[d] = by_div.get(d, 0) + 1
+    summary = ', '.join(f'{k} {v}' for k, v in sorted(by_div.items()))
+
     if args.json:
         print(json.dumps([{'id': c['id'], 'name': c['name'],
                            'date': datetime.datetime.fromtimestamp(
-                               c['startTimeSeconds'], datetime.timezone.utc).strftime('%Y-%m-%d'),
+                               c['startTimeSeconds'], datetime.timezone.utc)
+                           .strftime('%Y-%m-%d'),
                            'division': division_of(c['name']),
-                           'url': f'https://codeforces.com/contest/{c["id"]}'} for c in picked],
-                         indent=2))
+                           'url': f'https://codeforces.com/contest/{c["id"]}'}
+                          for c in picked], indent=2))
         return
-    print(f'\n{len(pool)} eligible round(s); drawing {len(picked)}:\n')
+    print(f'\n{len(pool)} eligible round(s) [{summary}]; drawing {len(picked)}:\n')
     for c in sorted(picked, key=lambda c: c['startTimeSeconds']):
         print('  ' + describe(c))
         print(f'         https://codeforces.com/contest/{c["id"]}')

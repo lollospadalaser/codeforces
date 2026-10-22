@@ -256,23 +256,30 @@ undocumented adjustment described in `RESEARCH_hidden_layer.md`.
 `pick_contest.py` draws a round you have **never solved a problem in**:
 
 ```
-pick_contest.py                              # random Div. 2 since 2019-01-01
-pick_contest.py --div div3 --since 2023-01-01
-pick_contest.py --div any --count 3 --seed 7
+pick_contest.py                              # random round, any division
+pick_contest.py --div div2 --since 2020-01-01
+pick_contest.py --div div3 div4 --count 3
 pick_contest.py --list                       # the whole eligible pool
 ```
 
 Rules: finished rounds only, starting on/after `--since` (default 2019-01-01),
-in the requested division, with zero accepted submissions from the handle (any
-verdict-OK submission counts, virtuals included), and **a Div. 2 pick is never a
-round that also had a Div. 1** - split legs and `Div. 1 + Div. 2` rounds are
-excluded by matching the round name. Educational rounds are their own series
-(`--div edu`), not Div. 2. Unrated rounds are checked lazily on the drawn
-candidates only, so a draw takes ~2 s; the submission list and every API answer
-are cached.
+in the requested division (default any), with zero accepted submissions from the
+handle (any verdict-OK submission counts, practice/virtual included), and **a
+Div. 2 pick is never a round that also had a Div. 1** - split legs and
+`Div. 1 + Div. 2` rounds are excluded by matching the round name before the
+bracket. Educational rounds are their own series (`--div edu`), not Div. 2.
+`other` (ICPC finals, marathons, special rounds - about 40% unrated) is only
+included when asked for explicitly.
 
-Verified against the API: 0 of the 368 Div. 2 candidates since 2019-01-01 has a
-Div. 1 sibling within 3 days of it, and 141 shared rounds were excluded.
+Caching, so the network is touched once for old data and once per new
+submission: `out/pick_state.json` holds the solved-contest index and a
+per-contest rated flag. The first run does one full `user.status` pull; after
+that a 100-submission probe per run says whether anything new arrived, and only
+then is the index rebuilt. Rated-ness is fetched once per contest, ever.
+
+Verified against the API (2019-01-01 onward): Div. 2 pool 244 with **0 rounds
+that also ran a Div. 1** and **0 with a solved problem**; pools div1 140,
+div3 121, div4 26, edu 124, combined 61.
 
 ### Rated ranges (division limits)
 
