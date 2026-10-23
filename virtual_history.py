@@ -18,14 +18,15 @@ Series:
     rating stays unchanged, the entry leaves the rating plot (its delta shows
     as "unrated"), while its performance is still computed and plotted.
 
---exact: everything happens in one command. First the fast pass runs and the
-fast rating + plots are printed/written immediately. Then the missing
-k-histories of every graded contest's field are fetched (the long part: hours
-for big fields, resumable, permanently cached). Contests whose k-table
-completed are recomputed with true internal ratings, the plots/CSV are
-rewritten with the exact values. Without --exact the run stays
-fully fast; exact numbers appear automatically once a contest's k-table is
-complete (fetch_internals.py builds them in the background).
+Default = fast: the same-score calibration on the displayed field, which is the
+best-measuring variant (MAE 1.08 on 2100 targets). No downloads.
+
+--exact (opt-in) additionally fetches the k-histories of each graded contest's
+field and recomputes with true internal ratings - hours on a 15k-participant
+field, resumable and permanently cached. It is NOT the default because the
+measurement says exact internals win on a minority of rounds and are
+catastrophic on 2020-2022; whenever a contest's k-table is already cached its
+exact numbers are used automatically (the per-contest field choice).
 
 Per-user results are cached in <outdir>/users/<handle>.json: re-running only
 adds NEW contests and rebuilds the outputs. --refresh re-reads your account
@@ -181,13 +182,13 @@ def finalize(rows, args, outdir):
     partial = [r for r in rows if (r.get('exact') or {}).get('state') == 'partial']
     if partial:
         print()
-        print('exact mode in progress (k-histories fetched so far):')
+        print('internals available for a possible upgrade (not fetched by default):')
         for r in partial:
             e = r['exact']
             pct = 100.0 * e['resolved'] / max(1, e['n_participants'])
             print(f"  {r['contestId']}: {e['resolved']}/{e['n_participants']} resolved "
-                  f"({pct:.1f}%) - run virtual_history.py --exact (or fetch_internals.py "
-                  f"--contest {r['contestId']}) to continue")
+                  f"({pct:.1f}%) - only if you want it: virtual_history.py --exact "
+                  f"(or fetch_internals.py --contest {r['contestId']})")
     if ungraded:
         print()
         print('excluded from the series (unrated/gym, no rating data):')
@@ -214,10 +215,12 @@ def main():
     ap.add_argument('--outdir', default=None)
     ap.add_argument('--no-plots', action='store_true')
     ap.add_argument('--fast', action='store_true',
-                    help='fast pass only: skip the exact k-history fetch '
-                         '(no long downloads; results stay approximate)')
+                    help='(now the default) skip the internals fetch')
     ap.add_argument('--exact', action='store_true',
-                    help='(kept for compatibility; the exact flow is the default)')
+                    help='fetch exact internals for graded contests that are not '
+                         'complete - SLOW (a 15k-participant field is hours); the '
+                         'per-contest field choice already uses internals whenever '
+                         'they are cached')
     ap.add_argument('--exact-limit', type=int, default=None,
                     help='cap k-history fetches per run (re-run to continue)')
     args = ap.parse_args()
@@ -290,10 +293,11 @@ def main():
     state.save_state(st_path, st)
     print(f'state: {n_new} computed, {len(rows) - n_new} from cache -> {st_path}')
 
-    # exact mode (default): fast preview first, then fetch the k-histories of
-    # graded contests still approximated, upgrade whatever became complete,
-    # and let the final finalize() pass write the exact outputs + difference.
-    if not args.fast:
+    # Default is the measured-best fast path (same-score calibration). The
+    # internals fetch is OPT-IN: it costs hours on a big field and the
+    # measurement says exact wins only on a minority of rounds, so the default
+    # must never start a 15k-handle download on its own.
+    if args.exact and not args.fast:
         todo = []
         for r in rows:
             if (r.get('graded') and r.get('place') is not None
