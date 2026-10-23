@@ -222,9 +222,18 @@ def contest_meta(cid):
 
 
 def contest_standings(cid):
-    """Bare standings call (the API rejects extra params for non-gym)."""
+    """Bare standings call (the API rejects extra params for non-gym).
+
+    Self-healing like rating_changes: a finished round's standings have
+    hundreds+ rows, so a tiny cached payload is a degraded response and gets
+    refetched once. A 5 KB stub once made a 15k-person round look like it had no
+    data at all: coverage 0.0003, every problem "no samples", and a performance
+    of 776 instead of 1680."""
     try:
         r = _call('contest.standings', {'contestId': int(cid)})
+        rows = (r.get('result') or {}).get('rows') or []
+        if 0 < len(rows) < MIN_PLAUSIBLE and int(cid) < 100000:   # not a gym
+            r = _call('contest.standings', {'contestId': int(cid)}, refresh=True)
     except ApiError:
         return None
     if r.get('status') != 'OK':
