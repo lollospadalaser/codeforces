@@ -54,14 +54,17 @@ def _write_cache(path, body):
             pass
 
 
-def _call(method, params=None, cache_key=None, ttl=None):
+MIN_PLAUSIBLE = 100   # fewer rating changes than this = degraded response
+
+
+def _call(method, params=None, cache_key=None, ttl=None, refresh=False):
     """ttl: None = cache forever; seconds otherwise. Returns parsed JSON dict
     (including {'status': 'FAILED', ...} bodies, which are cached as markers)."""
     os.makedirs(CACHE_DIR, exist_ok=True)
     key = cache_key or (method + '__' + '_'.join(
         f'{k}={v}' for k, v in sorted((params or {}).items())))
     path = _cache_path(key)
-    if os.path.exists(path):
+    if os.path.exists(path) and not refresh:
         age = time.time() - os.path.getmtime(path)
         if ttl is None or age < ttl:
             cached = _read_cache(path)
@@ -229,15 +232,25 @@ def contest_standings(cid):
     return r['result']
 
 
-def rating_changes(cid):
+def rating_changes(cid, refresh=False):
     """List of rating-change entries, or None when the contest is unrated.
 
     A transport/API error propagates: "unrated" and "couldn't reach Codeforces"
-    must not be confused (that silently drops rounds or marks them ungraded)."""
-    r = _call('contest.ratingChanges', {'contestId': int(cid)})
+    must not be confused (that silently drops rounds or marks them ungraded).
+
+    Self-healing cache: a finished round always has hundreds or thousands of
+    entries, so a partial payload (0 < n < MIN_PLAUSIBLE) is a degraded response
+    that must never be trusted from cache - it is refetched once and overwritten.
+    Codeforces served 5 rows for Round 961 during an outage; without this the bad
+    copy stuck forever and the round looked uncomputable long after recovery."""
+    r = _call('contest.ratingChanges', {'contestId': int(cid)}, refresh=refresh)
+    result = (r.get('result') or []) if r.get('status') == 'OK' else None
+    if not refresh and result is not None and 0 < len(result) < MIN_PLAUSIBLE:
+        r = _call('contest.ratingChanges', {'contestId': int(cid)}, refresh=True)
+        result = (r.get('result') or []) if r.get('status') == 'OK' else None
     if r.get('status') != 'OK':
         return None
-    return r.get('result') or []
+    return result
 
 
 def contest_status(cid, handle=None):
