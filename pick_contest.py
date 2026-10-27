@@ -9,7 +9,9 @@ Rules:
   * a Div. 2 pick is never a round that was also used for a Div. 1 - split legs
     ("Codeforces Round NNN (Div. 1)" + "(Div. 2)") and "Div. 1 + Div. 2" rounds
     are excluded by matching the round name before the bracket;
-  * unrated rounds are skipped by default.
+  * unrated rounds are skipped by default;
+  * optionally filtered by duration (e.g. --min-duration 150 for 2h30+); by
+    default there is no duration filter.
 
 Caching (out/pick_state.json): the solved-contest index is built with ONE
 user.status pull the first time; afterwards a single 100-submission probe per
@@ -22,6 +24,8 @@ Examples
   pick_contest.py --div div3 div4 --count 3
   pick_contest.py --list                   # the whole eligible pool
   pick_contest.py --refresh                # rebuild the local index
+  pick_contest.py --min-duration 150       # only rounds of 2h30 or longer
+  pick_contest.py --max-duration 120       # only rounds of 2h or shorter
 """
 import argparse
 import datetime
@@ -62,6 +66,14 @@ def base_name(name):
     """'Codeforces Round 1114 (Div. 3)' -> 'codeforces round 1114'. The two legs
     of one split round share this base."""
     return (name or '').split('(')[0].strip().lower()
+
+
+def fmt_duration(seconds):
+    """7200 -> '2:00'; 9000 -> '2:30'; None -> '?'."""
+    if not seconds:
+        return '?'
+    minutes = int(round(seconds / 60.0))
+    return f'{minutes // 60}:{minutes % 60:02d}'
 
 
 def parse_date(s):
@@ -179,7 +191,8 @@ def solved_index(handle, refresh=False, verbose=True):
 # --------------------------------------------------------------------------- #
 # pool
 # --------------------------------------------------------------------------- #
-def candidates(divisions, since, handle, refresh=False, verbose=True):
+def candidates(divisions, since, handle, refresh=False, verbose=True,
+               min_minutes=None, max_minutes=None):
     contests = [c for c in api.contest_list()
                 if c.get('phase') == 'FINISHED' and c.get('startTimeSeconds')]
     contests.sort(key=lambda c: c['startTimeSeconds'])
@@ -187,7 +200,8 @@ def candidates(divisions, since, handle, refresh=False, verbose=True):
                        if division_of(c['name']) in ('div1', 'combined')}
     solved = solved_index(handle, refresh=refresh, verbose=verbose)
 
-    out, dropped = [], {'date': 0, 'division': 0, 'solved': 0, 'shared': 0}
+    out, dropped = [], {'date': 0, 'division': 0, 'solved': 0, 'shared': 0,
+                        'duration': 0}
     for c in contests:
         if c['startTimeSeconds'] < since.timestamp():
             dropped['date'] += 1
@@ -196,6 +210,14 @@ def candidates(divisions, since, handle, refresh=False, verbose=True):
         if divisions and div not in divisions:
             dropped['division'] += 1
             continue
+        if min_minutes is not None or max_minutes is not None:
+            minutes = (c.get('durationSeconds') or 0) / 60.0
+            if min_minutes is not None and minutes < min_minutes:
+                dropped['duration'] += 1
+                continue
+            if max_minutes is not None and minutes > max_minutes:
+                dropped['duration'] += 1
+                continue
         if c['id'] in solved:
             dropped['solved'] += 1
             continue
@@ -206,15 +228,16 @@ def candidates(divisions, since, handle, refresh=False, verbose=True):
         out.append(c)
     if verbose:
         print('excluded: {date} before date, {division} other division, '
-              '{solved} already solved, {shared} shared with Div. 1'.format(**dropped),
-              file=sys.stderr)
+              '{duration} by duration, {solved} already solved, {shared} shared '
+              'with Div. 1'.format(**dropped), file=sys.stderr)
     return out
 
 
 def describe(c):
     ts = c['startTimeSeconds']
     date = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime('%Y-%m-%d')
-    return f"{c['id']:>5}  {date}  {division_of(c['name']):<8} {c['name']}"
+    return (f"{c['id']:>5}  {date}  {division_of(c['name']):<8} "
+            f"{fmt_duration(c.get('durationSeconds')):>5}  {c['name']}")
 
 
 def main():
@@ -227,6 +250,10 @@ def main():
                     help='division(s) to draw from (default: any)')
     ap.add_argument('--since', default='2019-01-01', help='earliest date, YYYY-MM-DD')
     ap.add_argument('--count', type=int, default=1, help='how many different rounds')
+    ap.add_argument('--min-duration', type=int, default=None, metavar='MINUTES',
+                    help='only rounds at least this long (default: no filter)')
+    ap.add_argument('--max-duration', type=int, default=None, metavar='MINUTES',
+                    help='only rounds at most this long (default: no filter)')
     ap.add_argument('--rated-only', default='on', choices=['on', 'off'],
                     help='skip rounds without rating changes (unrated)')
     ap.add_argument('--seed', type=int, default=None, help='reproducible draw')
@@ -247,7 +274,8 @@ def main():
     else:
         divs = args.div
     since = parse_date(args.since)
-    pool = candidates(divs, since, args.handle, refresh=args.refresh)
+    pool = candidates(divs, since, args.handle, refresh=args.refresh,
+                      min_minutes=args.min_duration, max_minutes=args.max_duration)
 
     if not pool:
         sys.exit('no eligible round - loosen --since/--div or check the handle')
@@ -289,6 +317,8 @@ def main():
                                c['startTimeSeconds'], datetime.timezone.utc)
                            .strftime('%Y-%m-%d'),
                            'division': division_of(c['name']),
+                           'durationSeconds': c.get('durationSeconds'),
+                           'duration': fmt_duration(c.get('durationSeconds')),
                            'url': f'https://codeforces.com/contest/{c["id"]}'}
                           for c in picked], indent=2))
         return
