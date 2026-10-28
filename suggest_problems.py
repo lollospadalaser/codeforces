@@ -245,15 +245,31 @@ def main():
     print()
     if not shown:
         print('  (nothing left — nice, everything in range is done!)')
+    n_moved = 0
     for s in shown:
         url = f'https://codeforces.com/contest/{s["cid"]}/problem/{s["idx"]}'
         note = ''
+        est, pub = s.get('est'), s['published']
         if s['category'] == 'suspect':
-            note = (f'  [CF {s["published"]} but ~{s["est"]:.0f} '
-                    f'({s["solvers"]} solvers)]')
-        print(f'  {s["rate"]:>4}  {s["cid"]}{s["idx"]:<3s} {s["name"][:46]:46s}  {url}{note}')
+            note = (f'  [CF {pub} but ~{est:.0f} ({s["solvers"]} solvers)]')
+            n_moved += 1
+        elif est is not None and abs(est - pub) >= 1:
+            note = f'  [CF {pub}]'
+            n_moved += 1
+        print(f'  {round(s["rate"]):>4}  {s["cid"]}{s["idx"]:<3s} {s["name"][:46]:46s}'
+              f'  {url}{note}')
     if len(shown) < len(sugg):
         print(f'  ... and {len(sugg) - len(shown)} more (use --limit 0 to print all)')
+    if shown:
+        print()
+        print('  how to read the number:')
+        print(f'    no bracket        = Codeforces\' published rating: {len(shown) - n_moved} '
+              f'problems, either {int(problem_ratings.FULL_SAMPLE)}+ solvers (the fit agrees '
+              f'with CF there) or no field to fit')
+        print(f'    [CF x]            = our estimate moved it: {n_moved} problems '
+              f'(between {problem_ratings.MIN_SOLVERS} and '
+              f'{int(problem_ratings.FULL_SAMPLE)} solvers)')
+        print('    [CF x but ~y (...)] = published rating untrustworthy (suspect)')
 
     if suspect_outside:
         suspect_outside.sort(key=lambda t: -t[0])

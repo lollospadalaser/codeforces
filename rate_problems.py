@@ -42,6 +42,68 @@ def my_contests(handle):
     return sorted(cids)
 
 
+def explain(key):
+    """Full derivation of one problem's estimate."""
+    import re
+    m = re.match(r'^(\d+)\s*([A-Za-z]\d*)$', key.strip())
+    if not m:
+        sys.exit(f'cannot parse {key!r}: use the form 2276G')
+    cid, idx = int(m.group(1)), m.group(2).upper()
+    standings = api.contest_standings(cid)
+    changes = api.rating_changes(cid)
+    if not standings or not changes:
+        sys.exit(f'no rating data for contest {cid}')
+    field = [e['oldRating'] for e in changes if e.get('oldRating')]
+    names = {e['handle']: e['oldRating'] for e in changes}
+    pi = next((i for i, p in enumerate(standings['problems'])
+               if p.get('index') == idx), None)
+    if pi is None:
+        sys.exit(f'contest {cid} has no problem {idx}')
+    prob = standings['problems'][pi]
+    solvers = []
+    for row in standings['rows']:
+        res = (row.get('problemResults') or [])
+        if pi < len(res) and res[pi].get('type') == 'FINAL' and (res[pi].get('points') or 0) > 0:
+            handle = row['party']['members'][0]['handle']
+            solvers.append((names.get(handle) or 0, handle))
+    solvers.sort(key=lambda t: -t[0])
+    published = prob.get('rating')
+    S = len(solvers)
+    fit = problem_ratings.fit_rating(field, S)
+    w = max(0.0, min(1.0, (problem_ratings.FULL_SAMPLE - S) / problem_ratings.FULL_SAMPLE))
+    est = None if fit is None else (1 - w) * published + w * fit
+    print(f'{cid}{idx}  {prob.get("name")}')
+    print(f'  contest      : {standings["contest"]["name"]}')
+    print(f'  published    : {published}')
+    print(f'  rated field  : {len(field)} participants')
+    print(f'  in-contest   : {S} solvers'
+          + (f' ({100.0*S/len(field):.2f}% of field)' if field else ''))
+    if solvers:
+        top = ', '.join(f'{h} ({r})' for r, h in solvers[:8])
+        print(f'  solved by    : {top}' + (' ...' if S > 8 else ''))
+    if fit is None:
+        print('  fit          : n/a (everyone solved it, or nobody did)')
+        print('  verdict      : keep the published rating')
+        return
+    hi = problem_ratings.fit_rating(field, S + 1) or fit
+    lo = problem_ratings.fit_rating(field, S - 1) or fit
+    sd = abs(hi - lo) / 2.0
+    cat = 'suspect' if (S < problem_ratings.MIN_SOLVERS
+                        or abs(est - published) >= problem_ratings.SUSPECT_DELTA) else 'normal'
+    reasons = []
+    if S < problem_ratings.MIN_SOLVERS:
+        reasons.append(f'solvers {S} < {problem_ratings.MIN_SOLVERS}')
+    if abs(est - published) >= problem_ratings.SUSPECT_DELTA:
+        reasons.append(f'|est - published| = {est - published:+.0f} >= '
+                       f'{problem_ratings.SUSPECT_DELTA}')
+    print(f'  fit          : {fit:.0f}   (rating at which the model expects {S} solvers)')
+    print(f'  blend        : w = {w:.2f} toward the fit '
+          f'(full trust in Codeforces at {problem_ratings.FULL_SAMPLE:.0f} solvers)')
+    print(f'  estimate     : {est:.0f} +- {sd:.0f}')
+    print(f'  category     : {cat}' + (f'  ({"; ".join(reasons)})' if reasons else ''))
+    print(f'  verdict      : window decisions use {est:.0f}, not {published}')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--handle', default='lollospadalaser')
@@ -50,7 +112,13 @@ def main():
     ap.add_argument('--suspects', action='store_true')
     ap.add_argument('--calibrate', action='store_true')
     ap.add_argument('--rebuild', action='store_true')
+    ap.add_argument('--why', metavar='PROBLEM', default=None,
+                    help='explain one problem, e.g. --why 2276G')
     args = ap.parse_args()
+
+    if args.why:
+        explain(args.why)
+        return
 
     if args.contests == 'his':
         cids = my_contests(args.handle)
