@@ -7,12 +7,19 @@ Usage:
 
 For every contest the user participated in VIRTUALLY since --since (detected
 from his submissions, same as virtual_history.py), take the contest's full
-problem list with difficulty ratings (from the standings API), drop the
-problems he has NOT yet completed (completed = any OK verdict anywhere in his
-whole submission history, including outside virtual contests), keep those
-whose difficulty rating is at most (base + threshold), and print them sorted
-by difficulty, easiest first, with clickable links. A CSV with the same data
-is written to out/.
+problem list, drop what he already completed (any OK verdict anywhere in his
+history) and what he removed by hand (out/removed_problems.json), keep what
+fits the window, and print it sorted by difficulty with links. A CSV with the
+same data is written to out/.
+
+Difficulty uses `cflib.problem_ratings`, a second opinion on Codeforces'
+published rating: a fit over the round's rated field and its in-contest solve
+count, blended toward the published value as the sample grows. Problems whose
+published rating cannot be trusted (solvers < 20, or the estimate differs by
+>= 300) are *suspect*: they are filtered and sorted by the ESTIMATE, suggested
+with a "[CF 2100 but ~2792 (5 solvers)]" note, and listed separately when the
+estimate puts them outside the window - Round 961 problem G is published 2100,
+really ~2790.
 
 base rating = the final rating of the virtual-history simulation (the
 rating-change chain built by virtual_history.py; run it first to create or
@@ -22,13 +29,32 @@ the account's internal rating is used with a note.
 import argparse
 import csv
 import datetime
+import json
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cflib import api, state  # noqa: E402
+from cflib import api, problem_ratings, state  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REMOVED_PATH = os.path.join(HERE, 'out', 'removed_problems.json')
+
+
+def load_removed():
+    """Your manual mute list: '2276G' -> {reason, at}. Category 1."""
+    try:
+        with open(REMOVED_PATH) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_removed(data):
+    os.makedirs(os.path.dirname(REMOVED_PATH), exist_ok=True)
+    tmp = REMOVED_PATH + '.tmp'
+    with open(tmp, 'w') as fh:
+        json.dump(data, fh, indent=1, sort_keys=True)
+    os.replace(tmp, REMOVED_PATH)
 OUTDIR = os.path.join(HERE, 'out')
 
 
@@ -66,9 +92,39 @@ def main():
                     help='optional lower difficulty bound')
     ap.add_argument('--limit', type=int, default=0,
                     help='max suggestions to print (0 = all)')
+    ap.add_argument('--by', default='est', choices=['est', 'published'],
+                    help='filter and sort by the estimated difficulty (default) or '
+                         'by Codeforces\' published rating')
+    ap.add_argument('--strict', action='store_true',
+                    help='drop suspect problems instead of suggesting them flagged')
+    ap.add_argument('--remove', metavar='PROBLEM', default=None,
+                    help='never suggest this problem again, e.g. --remove 2276G')
+    ap.add_argument('--reason', default='', help='why it is removed (stored with it)')
+    ap.add_argument('--unremove', metavar='PROBLEM', default=None)
+    ap.add_argument('--list-removed', action='store_true')
     ap.add_argument('--refresh', action='store_true')
     ap.add_argument('--no-csv', action='store_true')
     args = ap.parse_args()
+
+    removed = load_removed()
+    if args.remove:
+        removed[args.remove] = {'reason': args.reason,
+                                'at': datetime.datetime.now(datetime.timezone.utc)
+                                .isoformat(timespec='seconds')}
+        save_removed(removed)
+        print(f'removed {args.remove}'
+              + (f' ({args.reason})' if args.reason else ''))
+    if args.unremove:
+        if removed.pop(args.unremove, None):
+            save_removed(removed)
+            print(f'restored {args.unremove}')
+    if args.list_removed:
+        if not removed:
+            print('removed list is empty')
+        else:
+            for key, meta in sorted(removed.items()):
+                print(f'  {key:<10} {meta.get("reason", "")}')
+        return
 
     st = state.load_state(state.state_path(OUTDIR, args.handle))
     ch_start, ch_rows = state.chain(list(st['rows'].values()), start=args.start)
@@ -114,6 +170,11 @@ def main():
         ps_index = {(p.get('contestId'), p.get('index')): p.get('rating')
                     for p in ps.get('problems', [])}
 
+    # second opinion on every problem's difficulty (cached; small samples are
+    # the ones where the published rating lies)
+    pr_data = problem_ratings.build(scanned, refresh=args.refresh, verbose=False)
+    ratings = problem_ratings.for_contests(scanned, pr_data)
+
     upper = base + args.threshold
     n_listed = sum(1 for cid in scanned if problems[cid])
     total_candidates = 0
@@ -121,25 +182,47 @@ def main():
     unrated_skipped = 0
     window_skipped = 0
     sugg = []
+    suspect_outside = []      # published inside the window, estimate outside
+    removed_hits = 0
     for cid in scanned:
         for p in problems[cid]:
             total_candidates += 1
             idx = p.get('index')
+            key = f'{cid}{idx}'
+            if key in removed:
+                removed_hits += 1
+                continue
             if (cid, idx) in solved:
                 solved_excluded += 1
                 continue
-            r = p.get('rating')
-            if r is None:
-                r = ps_index.get((cid, idx))
-            if r is None:
+            published = p.get('rating')
+            if published is None:
+                published = ps_index.get((cid, idx))
+            if published is None:
                 unrated_skipped += 1
                 continue
-            if r > upper or (args.min is not None and r < args.min):
+            rec = ratings.get(key) or {}
+            est = rec.get('est')
+            category = rec.get('category', 'normal')
+            if category == 'suspect' and args.strict:
+                if published <= upper and est is not None and est > upper:
+                    suspect_outside.append((est, published, cid, idx, p.get('name') or '',
+                                            rec.get('solvers')))
                 window_skipped += 1
                 continue
-            sugg.append((int(r), cid, idx, p.get('name') or ''))
+            # the estimate decides eligibility unless --by published
+            rate = est if (args.by == 'est' and est is not None) else published
+            if rate > upper or (args.min is not None and rate < args.min):
+                if category == 'suspect' and published <= upper and est and est > upper:
+                    suspect_outside.append((est, published, cid, idx, p.get('name') or '',
+                                            rec.get('solvers')))
+                window_skipped += 1
+                continue
+            sugg.append({'rate': rate, 'published': published, 'est': est,
+                         'category': category, 'solvers': rec.get('solvers'),
+                         'cid': cid, 'idx': idx, 'name': p.get('name') or ''})
 
-    sugg.sort(key=lambda t: (t[0], t[1], t[2]))
+    sugg.sort(key=lambda s: (s['rate'], s['cid'], s['idx']))
     shown = sugg[:args.limit] if args.limit and args.limit > 0 else sugg
 
     scope = (f'virtual participations since {args.since}' if args.since
@@ -153,25 +236,45 @@ def main():
     print(f'candidate problems : {total_candidates}  '
           f'({solved_excluded} already solved, {unrated_skipped} without difficulty rating, '
           f'{window_skipped} outside the window)')
-    print(f'suggestions        : {len(sugg)} problems, sorted by difficulty')
+    n_suspect = sum(1 for s in sugg if s['category'] == 'suspect')
+    print(f'suggestions        : {len(sugg)} problems sorted by '
+          f'{("estimated" if args.by == "est" else "published")} difficulty'
+          + (f' ({n_suspect} flagged as unreliable published rating)' if n_suspect else ''))
+    if removed_hits:
+        print(f'removed by you     : {removed_hits} problems hidden (--list-removed)')
     print()
     if not shown:
         print('  (nothing left — nice, everything in range is done!)')
-    for r, cid, idx, name in shown:
-        url = f'https://codeforces.com/contest/{cid}/problem/{idx}'
-        print(f'  {r:>4}  {cid}{idx:<3s} {name[:50]:50s}  {url}')
+    for s in shown:
+        url = f'https://codeforces.com/contest/{s["cid"]}/problem/{s["idx"]}'
+        note = ''
+        if s['category'] == 'suspect':
+            note = (f'  [CF {s["published"]} but ~{s["est"]:.0f} '
+                    f'({s["solvers"]} solvers)]')
+        print(f'  {s["rate"]:>4}  {s["cid"]}{s["idx"]:<3s} {s["name"][:46]:46s}  {url}{note}')
     if len(shown) < len(sugg):
         print(f'  ... and {len(sugg) - len(shown)} more (use --limit 0 to print all)')
+
+    if suspect_outside:
+        suspect_outside.sort(key=lambda t: -t[0])
+        print()
+        print(f'left out because the published rating is misleading '
+              f'({len(suspect_outside)}):')
+        for est, published, cid, idx, name, solv in suspect_outside:
+            print(f'  ~{est:>4}  {cid}{idx:<3s} {name[:42]:42s}  '
+                  f'[CF {published}, {solv} solvers]')
 
     if not args.no_csv:
         os.makedirs(OUTDIR, exist_ok=True)
         csv_path = os.path.join(OUTDIR, 'suggested_problems.csv')
         with open(csv_path, 'w', newline='') as fh:
             wr = csv.writer(fh)
-            wr.writerow(['rating', 'contestId', 'index', 'name', 'url'])
-            for r, cid, idx, name in sugg:
-                wr.writerow([r, cid, idx, name,
-                             f'https://codeforces.com/contest/{cid}/problem/{idx}'])
+            wr.writerow(['est', 'published', 'solvers', 'category', 'contestId',
+                         'index', 'name', 'url'])
+            for s in sugg:
+                wr.writerow([round(s['rate']), s['published'], s['solvers'],
+                             s['category'], s['cid'], s['idx'], s['name'],
+                             f'https://codeforces.com/contest/{s["cid"]}/problem/{s["idx"]}'])
         print()
         print(f'csv: {csv_path}')
 
