@@ -3,6 +3,8 @@
 
 Rules:
   * only rounds starting on/after --since (default 2019-01-01);
+  * with --first the draw is replaced by the EARLIEST eligible round at/after
+    --since (chronological catch-up); --count N then takes the next N earliest;
   * only the requested division (default: any);
   * only rounds where you have solved ZERO problems (any verdict-OK submission
     counts, practice/virtual included);
@@ -20,6 +22,8 @@ rebuilt. contest.list / contest.ratingChanges are cached by cflib.api.
 
 Examples
   pick_contest.py                          # random round of any division
+  pick_contest.py --first                  # earliest round since 2019-01-01
+  pick_contest.py --first --since 2022-01-01 --div div2   # first unsolved Div. 2
   pick_contest.py --div div2 --since 2020-01-01
   pick_contest.py --div div3 div4 --count 3
   pick_contest.py --list                   # the whole eligible pool
@@ -240,6 +244,31 @@ def describe(c):
             f"{fmt_duration(c.get('durationSeconds')):>5}  {c['name']}")
 
 
+def pick_rated(ordered, count, rated_only, max_checks):
+    """Walk rounds in the given order and keep the first `count` rated ones.
+
+    "Is this round rated?" costs one cached API call per round, so it is asked
+    only about the rounds actually walked - never about the whole pool."""
+    picked, checks = [], 0
+    for c in ordered:
+        if rated_only:
+            verdict = rated_round(c['id'])
+            if verdict is False:
+                checks += 1
+                if checks > max_checks:
+                    sys.exit(f'gave up after {max_checks} unrated rounds')
+                continue
+            # verdict None = could not ask Codeforces; keep the round rather
+            # than dropping it silently
+            if verdict is None and checks == 0:
+                print('note: Codeforces unreachable - rated-ness not verified',
+                      file=sys.stderr)
+        picked.append(c)
+        if len(picked) >= count:
+            break
+    return picked
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -250,6 +279,9 @@ def main():
                     help='division(s) to draw from (default: any)')
     ap.add_argument('--since', default='2019-01-01', help='earliest date, YYYY-MM-DD')
     ap.add_argument('--count', type=int, default=1, help='how many different rounds')
+    ap.add_argument('--first', action='store_true',
+                    help='take the EARLIEST eligible round at/after --since instead '
+                         'of drawing at random (--count N = the N earliest)')
     ap.add_argument('--min-duration', type=int, default=None, metavar='MINUTES',
                     help='only rounds at least this long (default: no filter)')
     ap.add_argument('--max-duration', type=int, default=None, metavar='MINUTES',
@@ -283,27 +315,13 @@ def main():
     if args.list:
         picked = pool
     else:
-        # draw without replacement, checking "is this round rated?" only on the
-        # drawn candidates (one cached API call each) instead of on all of them
+        # 'first' = chronological catch-up: no shuffle, the pool is already
+        # sorted by start time. Otherwise draw without replacement.
         order = pool[:]
-        rng.shuffle(order)
-        picked, checks = [], 0
-        for c in order:
-            if args.rated_only == 'on':
-                verdict = rated_round(c['id'])
-                if verdict is False:
-                    checks += 1
-                    if checks > args.max_checks:
-                        sys.exit(f'gave up after {args.max_checks} unrated rounds')
-                    continue
-                # verdict None = could not ask Codeforces; keep the round rather
-                # than dropping it silently
-                if verdict is None and checks == 0:
-                    print('note: Codeforces unreachable - rated-ness not verified',
-                          file=sys.stderr)
-            picked.append(c)
-            if len(picked) >= args.count:
-                break
+        if not args.first:
+            rng.shuffle(order)
+        picked = pick_rated(order, args.count, args.rated_only == 'on',
+                            args.max_checks)
 
     by_div = {}
     for c in pool:
@@ -322,7 +340,8 @@ def main():
                            'url': f'https://codeforces.com/contest/{c["id"]}'}
                           for c in picked], indent=2))
         return
-    print(f'\n{len(pool)} eligible round(s) [{summary}]; drawing {len(picked)}:\n')
+    print(f'\n{len(pool)} eligible round(s) [{summary}]; '
+          f'{"first" if args.first else "drawing"} {len(picked)}:\n')
     for c in sorted(picked, key=lambda c: c['startTimeSeconds']):
         print('  ' + describe(c))
         print(f'         https://codeforces.com/contest/{c["id"]}')

@@ -289,6 +289,8 @@ undocumented adjustment described in `RESEARCH_hidden_layer.md`.
 
 ```
 pick_contest.py                              # random round, any division
+pick_contest.py --first                      # earliest unsolved round from --since
+pick_contest.py --first --since 2022-01-01 --div div2   # first unsolved Div. 2
 pick_contest.py --div div2 --since 2020-01-01
 pick_contest.py --div div3 div4 --count 3
 pick_contest.py --list                       # the whole eligible pool
@@ -302,6 +304,12 @@ Div. 2 pick is never a round that also had a Div. 1** - split legs and
 bracket. Educational rounds are their own series (`--div edu`), not Div. 2.
 `other` (ICPC finals, marathons, special rounds - about 40% unrated) is only
 included when asked for explicitly.
+
+`--first` turns the draw into a chronological catch-up: instead of a random
+round it takes the **earliest eligible round on/after `--since`** (the pool is
+date-sorted, so `--count N` gives the N earliest untouched rounds in order).
+Unrated rounds are still skipped; only the rounds actually walked get their
+rated check.
 
 Caching, so the network is touched once for old data and once per new
 submission: `out/pick_state.json` holds the solved-contest index and a
