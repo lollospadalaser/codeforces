@@ -2,7 +2,7 @@
 """Pick a random Codeforces round to practice, from a date onward.
 
 Rules:
-  * only rounds starting on/after --since (default 2019-01-01);
+  * only rounds starting on/after --since (default 2026-01-01);
   * with --first the draw is replaced by the EARLIEST eligible round at/after
     --since (chronological catch-up); --count N then takes the next N earliest;
   * only the requested division (default: any);
@@ -22,7 +22,7 @@ rebuilt. contest.list / contest.ratingChanges are cached by cflib.api.
 
 Examples
   pick_contest.py                          # random round of any division
-  pick_contest.py --first                  # earliest round since 2019-01-01
+  pick_contest.py --first                  # earliest round since 2026-01-01
   pick_contest.py --first --since 2022-01-01 --div div2   # first unsolved Div. 2
   pick_contest.py --div div2 --since 2020-01-01
   pick_contest.py --div div3 div4 --count 3
@@ -277,7 +277,8 @@ def main():
                     choices=['div1', 'div2', 'div3', 'div4', 'edu', 'combined',
                              'other', 'any'],
                     help='division(s) to draw from (default: any)')
-    ap.add_argument('--since', default='2019-01-01', help='earliest date, YYYY-MM-DD')
+    ap.add_argument('--since', default='2026-01-01',
+                    help='earliest date, YYYY-MM-DD (default 2026-01-01)')
     ap.add_argument('--count', type=int, default=1, help='how many different rounds')
     ap.add_argument('--first', action='store_true',
                     help='take the EARLIEST eligible round at/after --since instead '
