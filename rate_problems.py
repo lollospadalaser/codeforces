@@ -43,28 +43,32 @@ def my_contests(handle):
     return sorted(cids)
 
 
-def bucket_accuracy(solvers):
-    """(n, mae, within100) for this problem's sample bucket, from the cached
-    per-problem table of his own rounds - the honest error bar for a fit
-    (a large sample's `sd` is 0 because one solver more or less changes nothing,
-    which is not the same thing as being right)."""
+def _bucket_of(solvers):
+    return ('150+' if solvers >= 150 else '50-149' if solvers >= 50
+            else '20-49' if solvers >= 20 else '<20')
+
+
+def bucket_table():
+    """{bucket: (n, mae, within100)} of fit vs published on his own cached rounds -
+    the honest error bar for a fit (`sd` collapses to 0 once the sample is large:
+    one solver more or less moves nothing, which is not the same as being right)."""
     data = problem_ratings._load()
-    bucket = ('150+' if solvers >= 150 else '50-149' if solvers >= 50
-              else '20-49' if solvers >= 20 else '<20')
-    pairs = []
+    buckets = {}
     for rec in (data.get('contests') or {}).values():
         for p in rec.get('problems') or []:
             s, pub, fit = p.get('solvers'), p.get('published'), p.get('fit')
             if fit is None or pub is None:
                 continue
-            b = ('150+' if s >= 150 else '50-149' if s >= 50
-                 else '20-49' if s >= 20 else '<20')
-            if b == bucket:
-                pairs.append(abs(fit - pub))
-    if len(pairs) < 5:
-        return None
-    return (len(pairs), sum(pairs) / len(pairs),
-            100.0 * sum(1 for x in pairs if x <= 100) / len(pairs))
+            buckets.setdefault(_bucket_of(s), []).append(abs(fit - pub))
+    out = {}
+    for b, v in buckets.items():
+        out[b] = (len(v), sum(v) / len(v),
+                  100.0 * sum(1 for x in v if x <= 100) / len(v))
+    return out
+
+
+def bucket_accuracy(solvers):
+    return bucket_table().get(_bucket_of(solvers))
 
 
 def parse_key(raw):
@@ -187,6 +191,96 @@ def explain(raw):
         print(f'  verdict      : window decisions use {est:.0f}, not {published}')
 
 
+def parse_contest(raw):
+    """'2283' or a contest URL -> 2283."""
+    m = re.search(r'/contest/(\d+)', raw) or re.match(r'^\s*(\d+)\s*$', raw)
+    if not m:
+        sys.exit(f'cannot parse {raw!r}: use a contest id (2283) or its URL')
+    return int(m.group(1))
+
+
+def contest_table(raw):
+    """Every problem of ONE contest, including the ones CF has not rated yet.
+
+    The batch path behind suggest_problems.py can only rank problems Codeforces
+    already numbered (it skips `rating is None`), which is useless for a fresh
+    round: the whole field is unpublished and the fit is the only information
+    there is."""
+    cid = parse_contest(raw)
+    standings = api.contest_standings(cid)
+    changes = api.rating_changes(cid)
+    if not standings:
+        sys.exit(f'standings unavailable for contest {cid} (Codeforces degraded?)')
+    if not changes:
+        sys.exit(f'contest {cid} has no rating changes yet, and the fit needs the '
+                 f'rated field. Re-run after the round\'s rating update is published.')
+    field = [e['oldRating'] for e in changes if e.get('oldRating')]
+    counts = problem_ratings.solvers_by_problem(standings)
+    probs = standings['problems']
+    pub_n = sum(1 for p in probs if p.get('rating') is not None)
+    print(f'{cid}  {standings["contest"]["name"]}')
+    print(f'  rated field : {len(field)} participants')
+    print(f'  published   : {pub_n}/{len(probs)} problems have a CF rating'
+          + ('  (this round\'s numbers are not out yet, so every estimate is the '
+             'pure fit)' if pub_n == 0 else ''))
+    acc = bucket_table()
+    if acc:
+        print('  error bar (fit vs published on his rounds, by in-contest solvers):')
+        for b in ('150+', '50-149', '20-49', '<20'):
+            if b in acc:
+                n, mae, w100 = acc[b]
+                print(f'    {b:<7} n={n:>3}  MAE {mae:>4.0f}  within100 {w100:>3.0f}%')
+    print()
+    print(f'{"prob":<6}{"CF":>6}{"fit":>6}{"est":>6}{"+-":>5}{"solvers":>9}{"share":>8}'
+          f'{"w":>6}  category')
+    for i, p in enumerate(probs):
+        S = counts[i] if i < len(counts) else 0
+        published = p.get('rating')
+        fit = problem_ratings.fit_rating(field, S)
+        if fit is None:
+            est = float(published) if published is not None else None
+            sd = None
+            w = None
+            cat = 'n/a (no information)' if published is None else 'normal'
+        elif published is None:
+            est, sd, w, cat = fit, None, 1.0, 'unpublished'
+            hi = problem_ratings.fit_rating(field, S + 1) or fit
+            lo = problem_ratings.fit_rating(field, S - 1) or fit
+            sd = abs(hi - lo) / 2.0
+        else:
+            w = max(0.0, min(1.0, (problem_ratings.FULL_SAMPLE - S)
+                           / problem_ratings.FULL_SAMPLE))
+            est = (1 - w) * published + w * fit
+            hi = problem_ratings.fit_rating(field, S + 1) or fit
+            lo = problem_ratings.fit_rating(field, S - 1) or fit
+            sd = abs(hi - lo) / 2.0
+            cat = ('suspect' if (S < problem_ratings.MIN_SOLVERS
+                                 or abs(est - published) >= problem_ratings.SUSPECT_DELTA)
+                   else 'normal')
+        share = f'{100.0 * S / len(field):.1f}%' if field else '-'
+        print(f'{p.get("index", "?"):<6}'
+              f'{(f"{published}" if published is not None else "-"):>6}'
+              f'{(f"{fit:.0f}" if fit is not None else "-"):>6}'
+              f'{(f"{est:.0f}" if est is not None else "-"):>6}'
+              f'{(f"{sd:.0f}" if sd is not None else "-"):>5}'
+              f'{S:>9}{share:>8}'
+              f'{(f"{w:.2f}" if w is not None else "-"):>6}  {cat}')
+    fits = [(p.get('index'), problem_ratings.fit_rating(field, counts[i]))
+            for i, p in enumerate(probs)]
+    got = [(k, v) for k, v in fits if v is not None]
+    if len(got) >= 2:
+        print()
+        print('  spread: ' + ', '.join(f'{k}={v:.0f}' for k, v in got))
+        inv = [(a, b) for (a, ra), (b, rb) in zip(got, got[1:]) if rb < ra - 100]
+        if inv:
+            print('  inversions (a later problem fits well BELOW an earlier one): '
+                  + ', '.join(f'{a}>{b}' for a, b in inv))
+    if pub_n == 0:
+        print()
+        print('  every number above is the pure fit: Codeforces has not published its own')
+        print('  ratings for this round yet. Re-run --contest later to compare column CF.')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--handle', default='lollospadalaser')
@@ -199,10 +293,16 @@ def main():
                     default=None,
                     help='estimate ONE problem: 2276G, 2276/G or a problem URL '
                          '(works for problems Codeforces has not rated yet)')
+    ap.add_argument('--contest', metavar='ID', default=None,
+                    help='estimate EVERY problem of one contest (2283 or its URL), '
+                         'including problems Codeforces has not rated yet')
     args = ap.parse_args()
 
     if args.why:
         explain(args.why)
+        return
+    if args.contest:
+        contest_table(args.contest)
         return
 
     if args.contests == 'his':
