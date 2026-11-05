@@ -14,6 +14,7 @@ Three programs:
 | `fetch_internals.py --user H --since DATE` | one-time k-history backfill that switches contests to **exact** internal ratings (hours for whole fields, resumable, cached forever) |
 | `bench.py --contests ID` | measures predicted vs official deltas on that contest (exact-field validation) |
 | `verify.py` | validates the algorithm implementation against official `contest.ratingChanges` data |
+| `rate_problems.py --problem 2283E` | difficulty estimate for ONE problem (accepts `2283/E` or a problem URL, and works for problems Codeforces has not rated yet); without it, `--show`/`--suspects`/`--calibrate`/`--rebuild` rate the problems of his rounds |
 
 Everything is cached under `cache/` (safe to delete), outputs go to `out/`.
 

@@ -20,6 +20,7 @@ problem is inside your practice window.
 import argparse
 import json
 import os
+import re
 import statistics
 import sys
 
@@ -42,17 +43,61 @@ def my_contests(handle):
     return sorted(cids)
 
 
-def explain(key):
-    """Full derivation of one problem's estimate."""
-    import re
-    m = re.match(r'^(\d+)\s*([A-Za-z]\d*)$', key.strip())
-    if not m:
-        sys.exit(f'cannot parse {key!r}: use the form 2276G')
-    cid, idx = int(m.group(1)), m.group(2).upper()
+def bucket_accuracy(solvers):
+    """(n, mae, within100) for this problem's sample bucket, from the cached
+    per-problem table of his own rounds - the honest error bar for a fit
+    (a large sample's `sd` is 0 because one solver more or less changes nothing,
+    which is not the same thing as being right)."""
+    data = problem_ratings._load()
+    bucket = ('150+' if solvers >= 150 else '50-149' if solvers >= 50
+              else '20-49' if solvers >= 20 else '<20')
+    pairs = []
+    for rec in (data.get('contests') or {}).values():
+        for p in rec.get('problems') or []:
+            s, pub, fit = p.get('solvers'), p.get('published'), p.get('fit')
+            if fit is None or pub is None:
+                continue
+            b = ('150+' if s >= 150 else '50-149' if s >= 50
+                 else '20-49' if s >= 20 else '<20')
+            if b == bucket:
+                pairs.append(abs(fit - pub))
+    if len(pairs) < 5:
+        return None
+    return (len(pairs), sum(pairs) / len(pairs),
+            100.0 * sum(1 for x in pairs if x <= 100) / len(pairs))
+
+
+def parse_key(raw):
+    """'2283E', '2283/E', '2283 E' or a contest URL -> (2283, 'E')."""
+    s = raw.strip()
+    m = re.search(r'/contest/(\d+)/problem/([A-Za-z]\d*)', s)
+    if m:
+        return int(m.group(1)), m.group(2).upper()
+    m = re.match(r'^(\d+)\s*[/\s]?\s*([A-Za-z]\d*)$', s)
+    if m:
+        return int(m.group(1)), m.group(2).upper()
+    sys.exit(f'cannot parse {raw!r}: use 2276G, 2276/G or a contest URL '
+             f'(.../contest/2276/problem/G)')
+
+
+def explain(raw):
+    """Full derivation of one problem's estimate.
+
+    This is the "I want a number for THIS problem" mode. It matters most exactly
+    when Codeforces has no rating yet: the published value appears days-to-weeks
+    after a round (it is derived from who solved the problem), so an unpublished
+    problem is predicted from the pure fit, with no blend toward a number that
+    does not exist. Accepts 2283E, 2283/E, "2283 E" or a problem URL."""
+    cid, idx = parse_key(raw)
     standings = api.contest_standings(cid)
     changes = api.rating_changes(cid)
-    if not standings or not changes:
-        sys.exit(f'no rating data for contest {cid}')
+    if not standings:
+        sys.exit(f'standings unavailable for contest {cid} (Codeforces degraded?)')
+    if not changes:
+        sys.exit(f'contest {cid} has no rating changes yet, and the fit needs the '
+                 f'rated field (who is rated is exactly what it weighs). Re-run '
+                 f'after the round\'s rating update is published - virtual_history.py '
+                 f'retries that automatically for a week.')
     field = [e['oldRating'] for e in changes if e.get('oldRating')]
     names = {e['handle']: e['oldRating'] for e in changes}
     pi = next((i for i, p in enumerate(standings['problems'])
@@ -70,38 +115,76 @@ def explain(key):
     published = prob.get('rating')
     S = len(solvers)
     fit = problem_ratings.fit_rating(field, S)
-    w = max(0.0, min(1.0, (problem_ratings.FULL_SAMPLE - S) / problem_ratings.FULL_SAMPLE))
-    est = None if fit is None else (1 - w) * published + w * fit
+    # no published rating yet -> the fit IS the answer (there is nothing to blend
+    # toward). Otherwise blend toward Codeforces as the sample grows.
+    if published is None:
+        w = 1.0
+    else:
+        w = max(0.0, min(1.0,
+                          (problem_ratings.FULL_SAMPLE - S) / problem_ratings.FULL_SAMPLE))
+    est = None if fit is None else ((fit if published is None
+                                     else (1 - w) * published + w * fit))
     print(f'{cid}{idx}  {prob.get("name")}')
     print(f'  contest      : {standings["contest"]["name"]}')
-    print(f'  published    : {published}')
+    print(f'  published    : {published if published is not None else "not yet (CF publishes it after the round)"}')
     print(f'  rated field  : {len(field)} participants')
     print(f'  in-contest   : {S} solvers'
           + (f' ({100.0*S/len(field):.2f}% of field)' if field else ''))
     if solvers:
         top = ', '.join(f'{h} ({r})' for r, h in solvers[:8])
         print(f'  solved by    : {top}' + (' ...' if S > 8 else ''))
+    # neighbours: the published numbers of the other problems in the same round,
+    # the sanity check that catches an inversion
+    nb = []
+    for i, p in enumerate(standings['problems']):
+        s_i = 0
+        for row in standings['rows']:
+            res = (row.get('problemResults') or [])
+            if i < len(res) and res[i].get('type') == 'FINAL' and (res[i].get('points') or 0) > 0:
+                s_i += 1
+        nb.append((p.get('index'), p.get('rating'), s_i))
+    if len(nb) > 1:
+        print('  this round   : ' + ', '.join(
+            f'{k}={v if v is not None else "?"} ({s} sol)' for k, v, s in nb))
     if fit is None:
         print('  fit          : n/a (everyone solved it, or nobody did)')
-        print('  verdict      : keep the published rating')
+        print('  verdict      : ' + ('no published rating to fall back on - unratable'
+                                    if published is None else 'keep the published rating'))
         return
     hi = problem_ratings.fit_rating(field, S + 1) or fit
     lo = problem_ratings.fit_rating(field, S - 1) or fit
     sd = abs(hi - lo) / 2.0
-    cat = 'suspect' if (S < problem_ratings.MIN_SOLVERS
-                        or abs(est - published) >= problem_ratings.SUSPECT_DELTA) else 'normal'
     reasons = []
     if S < problem_ratings.MIN_SOLVERS:
         reasons.append(f'solvers {S} < {problem_ratings.MIN_SOLVERS}')
-    if abs(est - published) >= problem_ratings.SUSPECT_DELTA:
+    if published is None:
+        cat = 'unpublished'
+        reasons.append('Codeforces has no rating for it yet')
+        reasons.append(f'pure fit, no blend (blend needs a published value); '
+                       f'CF trust is full at {problem_ratings.FULL_SAMPLE:.0f} solvers')
+    elif abs(est - published) >= problem_ratings.SUSPECT_DELTA:
+        cat = 'suspect'
         reasons.append(f'|est - published| = {est - published:+.0f} >= '
                        f'{problem_ratings.SUSPECT_DELTA}')
+    else:
+        cat = 'suspect' if S < problem_ratings.MIN_SOLVERS else 'normal'
     print(f'  fit          : {fit:.0f}   (rating at which the model expects {S} solvers)')
     print(f'  blend        : w = {w:.2f} toward the fit '
           f'(full trust in Codeforces at {problem_ratings.FULL_SAMPLE:.0f} solvers)')
-    print(f'  estimate     : {est:.0f} +- {sd:.0f}')
-    print(f'  category     : {cat}' + (f'  ({"; ".join(reasons)})' if reasons else ''))
-    print(f'  verdict      : window decisions use {est:.0f}, not {published}')
+    print(f'  estimate     : {est:.0f} +- {sd:.0f}'
+          + ('   <- prediction' if published is None else ''))
+    acc = bucket_accuracy(S)
+    if acc:
+        n, mae, w100 = acc
+        print(f'  accuracy     : the fit reproduces published ratings at MAE {mae:.0f} '
+              f'({w100:.0f}% within 100) on the {n} problems of his rounds with '
+              f'{S if S < 150 else ">=150"} solvers')
+    print(f'  category     : {cat}' + (f'  ({" ; ".join(reasons)})' if reasons else ''))
+    if published is None:
+        print(f'  verdict      : prediction ~{est:.0f}; Codeforces publishes its own '
+              f'number a few days after the round - re-run then to compare')
+    else:
+        print(f'  verdict      : window decisions use {est:.0f}, not {published}')
 
 
 def main():
@@ -112,8 +195,10 @@ def main():
     ap.add_argument('--suspects', action='store_true')
     ap.add_argument('--calibrate', action='store_true')
     ap.add_argument('--rebuild', action='store_true')
-    ap.add_argument('--why', metavar='PROBLEM', default=None,
-                    help='explain one problem, e.g. --why 2276G')
+    ap.add_argument('--why', '--problem', '--predict', dest='why', metavar='PROBLEM',
+                    default=None,
+                    help='estimate ONE problem: 2276G, 2276/G or a problem URL '
+                         '(works for problems Codeforces has not rated yet)')
     args = ap.parse_args()
 
     if args.why:
