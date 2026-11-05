@@ -2,7 +2,8 @@
 """Pick a random Codeforces round to practice, from a date onward.
 
 Rules:
-  * only rounds starting on/after --since (default 2026-01-01);
+  * only rounds starting on/after --since; the default window is exactly ONE
+    YEAR before the day the script runs (rolling, no fixed date to maintain);
   * with --first the draw is replaced by the EARLIEST eligible round at/after
     --since (chronological catch-up); --count N then takes the next N earliest;
   * only the requested division (default: any);
@@ -22,7 +23,7 @@ rebuilt. contest.list / contest.ratingChanges are cached by cflib.api.
 
 Examples
   pick_contest.py                          # random round of any division
-  pick_contest.py --first                  # earliest round since 2026-01-01
+  pick_contest.py --first                  # earliest round in the last year
   pick_contest.py --first --since 2022-01-01 --div div2   # first unsolved Div. 2
   pick_contest.py --div div2 --since 2020-01-01
   pick_contest.py --div div3 div4 --count 3
@@ -82,6 +83,18 @@ def fmt_duration(seconds):
 
 def parse_date(s):
     return datetime.datetime.strptime(s, '%Y-%m-%d').replace(tzinfo=datetime.timezone.utc)
+
+
+def default_since(now=None):
+    """The default window: exactly one year before the day this runs, as a
+    YYYY-MM-DD string. Rolling on purpose - a pinned date ages out of relevance
+    and would need editing every season. Feb 29 has no counterpart in the
+    previous year, so it falls back to Feb 28."""
+    today = (now or datetime.datetime.now(datetime.timezone.utc)).date()
+    try:
+        return today.replace(year=today.year - 1).isoformat()
+    except ValueError:          # Feb 29 -> Feb 28
+        return today.replace(year=today.year - 1, day=28).isoformat()
 
 
 # --------------------------------------------------------------------------- #
@@ -277,8 +290,9 @@ def main():
                     choices=['div1', 'div2', 'div3', 'div4', 'edu', 'combined',
                              'other', 'any'],
                     help='division(s) to draw from (default: any)')
-    ap.add_argument('--since', default='2026-01-01',
-                    help='earliest date, YYYY-MM-DD (default 2026-01-01)')
+    ap.add_argument('--since', default=None,
+                    help='earliest date, YYYY-MM-DD (default: exactly one year '
+                         'before today)')
     ap.add_argument('--count', type=int, default=1, help='how many different rounds')
     ap.add_argument('--first', action='store_true',
                     help='take the EARLIEST eligible round at/after --since instead '
@@ -306,7 +320,10 @@ def main():
             divs.append('other')
     else:
         divs = args.div
-    since = parse_date(args.since)
+    since = parse_date(args.since or default_since())
+    if not args.since:
+        print(f'window: rounds from {since:%Y-%m-%d} onward (default = one year '
+              f'before today; --since to override)', file=sys.stderr)
     pool = candidates(divs, since, args.handle, refresh=args.refresh,
                       min_minutes=args.min_duration, max_minutes=args.max_duration)
 

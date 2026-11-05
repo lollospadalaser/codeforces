@@ -296,7 +296,8 @@ pick_contest.py --div div3 div4 --count 3
 pick_contest.py --list                       # the whole eligible pool
 ```
 
-Rules: finished rounds only, starting on/after `--since` (default 2026-01-01),
+Rules: finished rounds only, starting on/after `--since` (default: exactly one
+year before the day the script runs, so the window rolls forward on its own),
 in the requested division (default any), with zero accepted submissions from the
 handle (any verdict-OK submission counts, practice/virtual included), and **a
 Div. 2 pick is never a round that also had a Div. 1** - split legs and
