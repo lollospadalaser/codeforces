@@ -48,6 +48,17 @@ flags for `pick_contest.py`). Everything else - 0.81 GB of per-handle
 ratingChanges dumps, the one-off investigation scripts - was removed; any of it
 is re-fetched and re-cached on demand.
 
+A "no rating changes" answer is PROVISIONAL and never cached as a conclusion:
+right after a round ends Codeforces answers `{"status":"OK","result":[]}` while
+the rating update is still running (four such bodies from one afternoon now
+return 8k-15k rows), and an unrated round answers HTTP 400 with a `FAILED`
+body. Negative answers are re-requested after 30 min (`api.NEGATIVE_TTL`), the
+name-derived band of a round without data is provisional too
+(`bands.PROVISIONAL_TTL`), and `virtual_history.py` retries an ungraded round
+for up to a week (`retry_pending`), so a virtual done minutes after a round
+ends picks its real performance up on a later run instead of staying excluded
+for ever.
+
 ## Quick start
 
 ```bash

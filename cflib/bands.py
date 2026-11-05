@@ -24,6 +24,7 @@ Cached in cache/band_<cid>.json; OVERRIDES wins over everything.
 import json
 import os
 import re
+import time
 
 from . import api
 
@@ -31,6 +32,10 @@ STANDARD = [1400, 1600, 1900, 2100]  # the limits CF uses
 DRIFT = 40        # ratings may sit this much above the limit (registration snapshot)
 TAIL = 30         # use the 30th-highest rated rating (robust to drift outliers)
 MIN_SAMPLE = 100  # below this the rating-changes payload is not believable
+# A band derived from the NAME (or an unparseable name = UNKNOWN) is a fallback
+# for missing data, not a conclusion: a pending rating update produces one, and
+# the empirical derivation must take over as soon as the field exists.
+PROVISIONAL_TTL = 1800
 
 OVERRIDES = {}    # contestId -> [lo, hi] manual exceptions; hi None = no cap
 
@@ -83,8 +88,11 @@ def band_info(cid, refresh=False):
         try:
             d = json.load(open(p))
             if d.get('source') in ('empirical', 'name', 'unknown', 'override'):
-                return {'lo': d['lo'], 'hi': d['hi'], 'source': d['source'],
-                        'n': d.get('n')}
+                provisional = d.get('source') in ('name', 'unknown')
+                if not (provisional
+                        and time.time() - os.path.getmtime(p) > PROVISIONAL_TTL):
+                    return {'lo': d['lo'], 'hi': d['hi'], 'source': d['source'],
+                            'n': d.get('n')}
         except Exception:
             pass
 

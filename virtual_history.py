@@ -61,6 +61,38 @@ def report_row(rec):
     return {kk: vv for kk, vv in rec.items() if kk != 'need_lut'}
 
 
+PENDING_RETRY_S = 900          # retry an ungraded round at most this often
+PENDING_WINDOW_S = 7 * 86400   # a rating update is never pending longer than this
+
+
+def contest_end_ts(cid):
+    """epoch of the round's END, or None when the contest is unknown."""
+    meta = api.contest_meta(cid) or {}
+    start = meta.get('startTimeSeconds')
+    if start is None:
+        return None
+    return start + (meta.get('durationSeconds') or 0)
+
+
+def retry_pending(rec, cid, now):
+    """Does this cached UNGRADED round deserve another attempt?
+
+    Running a virtual minutes after a round ends is normal, and at that moment
+    Codeforces has not published the round's ratingChanges yet: no field, no
+    performance, round out of the chain. The verdict is cached in the state file,
+    so without this the round would stay excluded for ever even after the rating
+    update lands. Retry while the update can still be pending (a week), throttled,
+    and never for rounds that are genuinely unrated/gym or from long ago."""
+    if rec is None or rec.get('graded'):
+        return False
+    if rec.get('api_error'):      # network blip: retry, it is not a verdict
+        return (now - (rec.get('computed_at') or 0)) > PENDING_RETRY_S
+    end = contest_end_ts(cid)
+    if end is None or end + PENDING_WINDOW_S < now:
+        return False
+    return (now - (rec.get('computed_at') or 0)) > PENDING_RETRY_S
+
+
 def finalize(rows, args, outdir):
     """Render table/CSV/JSON/plots for the current row contents.
 
@@ -255,11 +287,11 @@ def main():
     for v in vcs:
         cid = v['contestId']
         rec = st['rows'].get(str(cid))
-        # recompute if missing, forced, a recent contest that had no rating
-        # data yet (published later), or a cached approx whose k-table has
-        # since completed (auto-upgrade to exact)
-        recent_pending = (rec is not None and not rec.get('graded')
-                          and v['start_ts'] + 86400 > now)
+        # recompute if missing, forced, a round whose rating update is still
+        # pending or that failed on a network blip (retried for a while, then
+        # given up), or a cached approx whose k-table has since completed
+        # (auto-upgrade to exact)
+        pending_retry = retry_pending(rec, cid, now)
         need_upgrade = False
         if (rec is not None and rec.get('graded')
                 and (rec.get('exact') or {}).get('state') != 'complete'):
@@ -267,7 +299,7 @@ def main():
             need_upgrade = ready
         stale_cal = bool(args.no_calibrate and rec is not None
                          and (rec.get('offset') or rec.get('cal_n')))
-        if rec is None or args.force or recent_pending or need_upgrade or stale_cal:
+        if rec is None or args.force or pending_retry or need_upgrade or stale_cal:
             rec = state.compute_record(cid, args.handle, field_add=args.field_add,
                                        do_calibrate=not args.no_calibrate,
                                        max_cal=args.max_cal)

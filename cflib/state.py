@@ -15,6 +15,26 @@ from . import api, bands, engine, eras, internals, rating, scores
 
 STATE_VERSION = 3
 LUT_MAX = 8000
+# rating changes vs standings rows for the RATED field: measured 0.97-1.92 on 21
+# rounds (older rounds 1.0, modern rounds 1.35-1.92 because standings come back
+# as a renumbered subset). Far below that the payload is partial, not the field.
+MIN_FIELD_RATIO = 0.6
+
+
+def _field_usable(rc, standings):
+    """Is this contest's rating field real and complete?
+
+    A finished round has hundreds+ rating changes and a standings list of
+    comparable size. A rating update that is still running answers FAILED/empty;
+    an outage serves stubs (5 rows once made a 15k-person round report a
+    performance of 776 where the truth was 1680). Both must be refetched instead
+    of being turned into a number."""
+    if rc is None or len(rc) < api.MIN_PLAUSIBLE:
+        return False
+    rows = len((standings or {}).get('rows') or [])
+    if rows >= 300 and len(rc) < MIN_FIELD_RATIO * rows:
+        return False
+    return True
 
 
 def fmt_dt(ts):
@@ -84,21 +104,31 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
     except Exception as exc:      # no cached copy and the API is unreachable
         return {'contestId': cid, 'name': meta.get('name', f'contest {cid}'),
                 'type': meta.get('type'), 'graded': False, 'api_error': True,
+                'computed_at': time.time(),
                 'note': f'rating data unavailable: {type(exc).__name__}'}
-    # A real Codeforces round always has hundreds/thousands of rating changes.
-    # A handful means the API is degraded (seen: Round 961 served 5 rows and no
-    # standings), and any performance computed from that field is fiction.
-    if rc is not None and len(rc) < 100:
+    # A real Codeforces round always has hundreds/thousands of rating changes and
+    # a field of comparable size. Anything less is either a rating update that is
+    # STILL RUNNING (do a virtual minutes after a round ends and this is exactly
+    # what Codeforces answers) or a degraded payload. One forced refetch, then
+    # give up explicitly: never a cached verdict, never a number from that field.
+    if not _field_usable(rc, standings) and int(cid) < 100000:   # not a gym
+        rc = api.rating_changes(cid, refresh=True)
+        standings = api.contest_standings(cid, refresh=True) or standings
+    if rc is not None and not _field_usable(rc, standings):
+        rows_n = len((standings or {}).get('rows') or [])
         return {'contestId': cid, 'name': meta.get('name', f'contest {cid}'),
                 'type': meta.get('type'), 'graded': False, 'api_degraded': True,
-                'note': f'only {len(rc)} rating changes returned - Codeforces data '
-                        f'degraded, no reliable field'}
+                'computed_at': time.time(),
+                'note': f'no usable rating field: {len(rc)} rating changes for '
+                        f'{rows_n} standings rows - rating update still pending, '
+                        f'round unrated, or Codeforces data degraded'}
     result = scores.virtual_result(cid, handle, standings)
     rec = {
         'contestId': cid,
         'name': meta.get('name', f'contest {cid}'),
         'type': meta.get('type'),
         'graded': rc is not None,
+        'computed_at': time.time(),
     }
     if result is None:
         rec['note'] = 'no virtual submissions found'
@@ -114,6 +144,8 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
         'n_virtual_submissions': result.get('n_virtual_submissions'),
     })
     if rc is None or standings is None:
+        rec['note'] = ('rating data unavailable for this contest (rating update '
+                       'pending, round unrated, or the API refused)')
         return rec
     place, pm, cov = scores.estimate_place(cid, result, rc, standings)
     rec['place'] = place

@@ -56,6 +56,14 @@ def _write_cache(path, body):
 
 MIN_PLAUSIBLE = 100   # fewer rating changes than this = degraded response
 
+# A "no rating changes" answer is PROVISIONAL, never a conclusion: a round whose
+# rating update is still being computed answers exactly like a genuinely unrated
+# one (FAILED or an empty result), and a degraded payload answers that way too.
+# Codeforces will not tell us again unless we ask, so a negative answer older
+# than this is re-requested instead of being served for ever. This is what makes
+# a virtual run minutes after a round ends fix itself on the next run.
+NEGATIVE_TTL = 1800
+
 
 def _call(method, params=None, cache_key=None, ttl=None, refresh=False):
     """ttl: None = cache forever; seconds otherwise. Returns parsed JSON dict
@@ -87,6 +95,19 @@ def _call(method, params=None, cache_key=None, ttl=None, refresh=False):
             return body
         except urllib.error.HTTPError as exc:
             _last_call[0] = time.time()
+            # Codeforces answers a DEFINITE refusal with HTTP 400 plus a real
+            # JSON verdict ("Rating changes are unavailable for this contest",
+            # "handle: User with handle x not found"). That is an answer, not a
+            # transport failure: read the body and cache it as a marker, exactly
+            # like a 200 FAILED body - otherwise an unrated round looks like a
+            # network error forever and gets retried on every run.
+            try:
+                body = json.loads(exc.read().decode('utf-8'))
+            except Exception:
+                body = None
+            if isinstance(body, dict) and body.get('status') == 'FAILED':
+                _write_cache(path, body)
+                return body
             if 400 <= exc.code < 500 and exc.code != 429:
                 stale = _read_cache(path) if os.path.exists(path) else None
                 if stale is not None:
@@ -221,7 +242,7 @@ def contest_meta(cid):
     return None
 
 
-def contest_standings(cid):
+def contest_standings(cid, refresh=False):
     """Bare standings call (the API rejects extra params for non-gym).
 
     Self-healing like rating_changes: a finished round's standings have
@@ -230,7 +251,7 @@ def contest_standings(cid):
     data at all: coverage 0.0003, every problem "no samples", and a performance
     of 776 instead of 1680."""
     try:
-        r = _call('contest.standings', {'contestId': int(cid)})
+        r = _call('contest.standings', {'contestId': int(cid)}, refresh=refresh)
         rows = (r.get('result') or {}).get('rows') or []
         if 0 < len(rows) < MIN_PLAUSIBLE and int(cid) < 100000:   # not a gym
             r = _call('contest.standings', {'contestId': int(cid)}, refresh=True)
@@ -239,6 +260,16 @@ def contest_standings(cid):
     if r.get('status') != 'OK':
         return None
     return r['result']
+
+
+def _negative_rating_changes(path):
+    """True when the cached ratingChanges body is a NEGATIVE answer: FAILED, or
+    a payload too small to be a real field (a pending rating update and an
+    unrated round are indistinguishable, and both must stay retryable)."""
+    d = _read_cache(path)
+    if d is None:
+        return False
+    return d.get('status') != 'OK' or len(d.get('result') or []) < MIN_PLAUSIBLE
 
 
 def rating_changes(cid, refresh=False):
@@ -251,11 +282,27 @@ def rating_changes(cid, refresh=False):
     entries, so a partial payload (0 < n < MIN_PLAUSIBLE) is a degraded response
     that must never be trusted from cache - it is refetched once and overwritten.
     Codeforces served 5 rows for Round 961 during an outage; without this the bad
-    copy stuck forever and the round looked uncomputable long after recovery."""
-    r = _call('contest.ratingChanges', {'contestId': int(cid)}, refresh=refresh)
+    copy stuck forever and the round looked uncomputable long after recovery.
+
+    A negative answer is also re-requested once it is older than NEGATIVE_TTL:
+    right after a round ends the rating update is still running, so the correct
+    answer appears only later - caching "none" for ever kept such a round out of
+    the virtual-history chain permanently."""
+    key = f'contest.ratingChanges__contestId={int(cid)}'
+    if not refresh:
+        try:
+            path = _cache_path(key)
+            if (time.time() - os.path.getmtime(path) > NEGATIVE_TTL
+                    and _negative_rating_changes(path)):
+                refresh = True
+        except OSError:
+            pass
+    r = _call('contest.ratingChanges', {'contestId': int(cid)}, cache_key=key,
+              refresh=refresh)
     result = (r.get('result') or []) if r.get('status') == 'OK' else None
     if not refresh and result is not None and 0 < len(result) < MIN_PLAUSIBLE:
-        r = _call('contest.ratingChanges', {'contestId': int(cid)}, refresh=True)
+        r = _call('contest.ratingChanges', {'contestId': int(cid)}, cache_key=key,
+                  refresh=True)
         result = (r.get('result') or []) if r.get('status') == 'OK' else None
     if r.get('status') != 'OK':
         return None
