@@ -161,33 +161,64 @@ def finalize(rows, args, outdir):
                    'rows': [report_row(r) for r in rows], 'start': start},
                   fh, indent=2, default=str)
 
-    perf_series = [{'date': r['date_ts'], 'value': r['performance'],
-                    'label': str(r['contestId'])} for r in chain_rows]
-    rating_series = []
-    if chain_rows:
-        rating_series.append({'date': chain_rows[0]['date_ts'] - 1, 'value': start,
-                              'label': 'start'})
-        for r in chain_rows:
-            if not r.get('rated', True):
-                continue  # outside the round's rated range: no rating point
-            rating_series.append({'date': r['date_ts'], 'value': r['rating_after'],
-                                  'label': str(r['contestId'])})
+    def series_of(chrows, st):
+        perf = [{'date': r['date_ts'], 'value': r['performance'],
+                 'label': str(r['contestId'])} for r in chrows]
+        rating = []
+        if chrows:
+            rating.append({'date': chrows[0]['date_ts'] - 1, 'value': st, 'label': 'start'})
+            for r in chrows:
+                if not r.get('rated', True):
+                    continue  # outside the round's rated range: no rating point
+                rating.append({'date': r['date_ts'], 'value': r['rating_after'],
+                               'label': str(r['contestId'])})
+        return perf, rating
 
+    perf_series, rating_series = series_of(chain_rows, start)
+
+    # BOTH views are always produced: the windowed career (above) and the old
+    # "every virtual counts" career, so the effect of --max-age is visible at a
+    # glance instead of having to re-run the tool with 'off'. The second chain
+    # walks COPIES - state.chain writes into the rows it visits.
+    all_rows = [dict(r) for r in rows
+                if r.get('need_lut') and r.get('performance') is not None]
+    start_all, chain_all = state.chain(all_rows, start=args.start)
+    perf_all, rating_all = series_of(chain_all, start_all)
+    win_label = (f'rounds held within {age.fmt_age(max_age)}' if max_age
+                 else 'no age limit (window off)')
+    all_label = 'every virtual'
 
     if not args.no_plots:
-        p1 = os.path.join(outdir, 'history_performance.png')
-        ok1 = plotting.series_png(perf_series, p1, f'Virtual-contest performance '
-                                  f'({args.handle})', 'zero-move performance rating')
-        p2 = os.path.join(outdir, 'history_rating.png')
-        ok2 = plotting.series_png(rating_series, p2, f'Simulated rating trajectory '
-                                  f'({args.handle})', 'rating (internal scale)')
-        print(f'png: {p1} ({ok1}) ; {p2} ({ok2})')
+        plots = (
+            (os.path.join(outdir, 'history_performance.png'), perf_series,
+             f'Virtual-contest performance ({args.handle}) - {win_label}',
+             'zero-move performance rating'),
+            (os.path.join(outdir, 'history_rating.png'), rating_series,
+             f'Simulated rating trajectory ({args.handle}) - {win_label}', 'rating'),
+            (os.path.join(outdir, 'history_performance_all.png'), perf_all,
+             f'Virtual-contest performance ({args.handle}) - {all_label}', 
+             'zero-move performance rating'),
+            (os.path.join(outdir, 'history_rating_all.png'), rating_all,
+             f'Simulated rating trajectory ({args.handle}) - {all_label}', 'rating'),
+        )
+        for path, series, title, ylabel in plots:
+            print(f'png : {path} ({plotting.series_png(series, path, title, ylabel)})')
     html_path = plotting.report_html(
-        [('Performance (zero-move rating) per virtual contest', perf_series),
-         ('Simulated rating trajectory (start = %s)' %
-          (f'{start:.0f}' if start is not None else 'n/a'), rating_series)],
+        [(f'Performance (zero-move rating) per virtual contest - {win_label}',
+          perf_series),
+         (f'Simulated rating trajectory (start = '
+          f'{f"{start:.0f}" if start is not None else "n/a"}) - {win_label}',
+          rating_series),
+         (f'Performance (zero-move rating) - {all_label}, no age limit'
+          + ('' if max_age else ' (identical: the window is off)'), perf_all),
+         (f'Simulated rating trajectory (start = '
+          f'{f"{start_all:.0f}" if start_all is not None else "n/a"}) - {all_label}, '
+          f'no age limit'
+          + ('' if max_age else ' (identical: the window is off)'), rating_all)],
         os.path.join(outdir, 'history.html'),
         f'Codeforces virtual contests - {args.handle}')
+    if chain_all:
+        print(f'png/html: both views written - {win_label} and every virtual')
     print(f'csv : {csv_path}')
     print(f'json: {json_path}')
     print(f'html: {html_path}')
@@ -242,7 +273,10 @@ def finalize(rows, args, outdir):
     if chain_rows:
         print()
         print(f"simulated rating after the last virtual: {chain_rows[-1]['rating_after']:.0f}"
-              f"  (chain start {start:.0f}; this is the base used by suggest_problems.py)")
+              f"  (chain start {start:.0f}; this is the base used by suggest_problems.py)" + (
+                  f"  |  every virtual (no age limit): {chain_all[-1]['rating_after']:.0f}"
+                  if max_age and chain_all else
+                  "  |  no age limit: the same, the window is off" if not max_age else ""))
     chosen = [(r['contestId'], (r.get('field') or {}).get('chosen'))
               for r in chain_rows if (r.get('field') or {}).get('chosen')]
     if chosen:

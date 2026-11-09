@@ -140,6 +140,13 @@ cosmetic: the simulated rating is 2154 with no limit, 1679 at 2y, 1650 at 1y,
 1600 at 6m (10 of 26 runs fall outside the one-year window, the oldest being a
 2355-day-old Round 643).
 
+Both views are charted on every run, so the window never has to be toggled to
+see what it does: `out/history_performance.png` and `out/history_rating.png`
+are the windowed career, `out/history_performance_all.png` and
+`out/history_rating_all.png` are the same two series with every virtual
+included, and `out/history.html` shows all four. With `--max-age off` the two
+pairs are identical and the run says so.
+
 ### Problem suggestions
 
 `suggest_problems.py` looks at every round you participated in **virtually**
