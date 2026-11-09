@@ -127,6 +127,8 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
         'contestId': cid,
         'name': meta.get('name', f'contest {cid}'),
         'type': meta.get('type'),
+        # the round's own date: '--max-age' measures the run against it
+        'contest_start_ts': meta.get('startTimeSeconds'),
         'graded': rc is not None,
         'computed_at': time.time(),
     }

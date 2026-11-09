@@ -4,6 +4,7 @@
 Usage:
   suggest_problems.py [--handle H] [--since YYYY-MM-DD] [--rating N]
                       [--threshold 400] [--min R] [--limit N] [--refresh] [--no-csv]
+                      [--max-age 1y]
 
 For every contest the user participated in VIRTUALLY since --since (detected
 from his submissions, same as virtual_history.py), take the contest's full
@@ -11,6 +12,11 @@ problem list, drop what he already completed (any OK verdict anywhere in his
 history) and what he removed by hand (out/removed_problems.json), keep what
 fits the window, and print it sorted by difficulty with links. A CSV with the
 same data is written to out/.
+
+--max-age (default 1y) drops a virtual whose round was HELD more than that long
+before he ran it - the same rule virtual_history.py applies to the rating chain,
+so the base rating here and the simulated rating there always come from the same
+set of rounds. 6m / 12w / 90d or a bare number of days; 'off' = no limit.
 
 Difficulty uses `cflib.problem_ratings`, a second opinion on Codeforces'
 published rating: a fit over the round's rated field and its in-contest solve
@@ -34,7 +40,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cflib import api, problem_ratings, state  # noqa: E402
+from cflib import age, api, problem_ratings, state  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REMOVED_PATH = os.path.join(HERE, 'out', 'removed_problems.json')
@@ -82,6 +88,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--handle', default='lollospadalaser')
     ap.add_argument('--since', default=None, help='YYYY-MM-DD (inclusive)')
+    ap.add_argument('--max-age', default='1y',
+                    help="how old a round may be when you ran it virtually: older "
+                         "rounds are left out of the pool and of the simulation "
+                         "(default 1y; 6m/12w/90d or a bare number of days; "
+                         "'off' = no limit)")
     ap.add_argument('--rating', type=float, default=None,
                     help='base rating (default: final rating of the virtual-history simulation)')
     ap.add_argument('--start', type=float, default=None,
@@ -127,7 +138,15 @@ def main():
         return
 
     st = state.load_state(state.state_path(OUTDIR, args.handle))
-    ch_start, ch_rows = state.chain(list(st['rows'].values()), start=args.start)
+    try:
+        max_age = age.parse_max_age(args.max_age)
+    except ValueError as exc:
+        sys.exit(str(exc))
+    # the base comes from the SAME set of rounds the pool is built from: a round
+    # too old to suggest problems for must not move the rating either
+    ch_start, ch_rows = state.chain(
+        age.split_rows(list(st['rows'].values()), max_age,
+                       meta_fn=api.contest_meta)[0], start=args.start)
     if args.rating is not None:
         internal, display, k, _ = state.account_internal(args.handle, None, args.refresh)
         base, base_src = float(args.rating), (
@@ -151,6 +170,16 @@ def main():
               for s in subs if s['verdict'] == 'OK'}
 
     vcs = api.virtual_contests(args.handle, ttl=0 if args.refresh else 600)
+    dropped_old = []
+    if max_age:
+        fresh = []
+        for v in vcs:
+            org = (api.contest_meta(v['contestId']) or {}).get('startTimeSeconds')
+            if org is not None and v['start_ts'] - org > max_age:
+                dropped_old.append((v, (v['start_ts'] - org) / 86400.0))
+            else:
+                fresh.append(v)
+        vcs = fresh
     cutoff = None
     if args.since:
         cutoff = datetime.datetime.fromisoformat(args.since).replace(tzinfo=tz()).timestamp()
@@ -228,6 +257,13 @@ def main():
     scope = (f'virtual participations since {args.since}' if args.since
              else 'all virtual participations')
     print(f'== problem suggestions for {args.handle} ({scope}) ==')
+    print(f'max round age      : '
+          + (f'{age.fmt_age(max_age)}'
+             + (f'  ({len(dropped_old)} virtual(s) dropped: the round was older than '
+                f'that when you ran it)' if dropped_old else '  (nothing dropped)')
+             + '  [--max-age off = no limit]' if max_age else 'no limit'))
+    for v, days in sorted(dropped_old, key=lambda x: -x[1]):
+        print(f'  dropped {v["contestId"]}: round was {days:.0f}d old when you ran it')
     print(f'base rating        : {base:.0f}  ({base_src})')
     print(f'difficulty window  : up to {upper:.0f}  (base + {args.threshold:.0f})'
           + (f', from {args.min:.0f}' if args.min is not None else ''))

@@ -9,8 +9,8 @@ Three programs:
 | file | what it does |
 |------|--------------|
 | `predict.py CONTEST_ID` | single virtual contest: performance + rating change (official formula, calibrated) |
-| `virtual_history.py --since DATE` | all virtual contests since a date: performance series **and** simulated rating trajectory, CSV + plots |
-| `suggest_problems.py --since DATE` | unsolved problems from the rounds you virtually participated in, sorted by difficulty up to base rating + 400 |
+| `virtual_history.py --since DATE` | all virtual contests since a date: performance series **and** simulated rating trajectory, CSV + plots (only rounds held at most `--max-age` before your run, default 1y) |
+| `suggest_problems.py --since DATE` | unsolved problems from the rounds you virtually participated in, sorted by difficulty up to base rating + 400 (same `--max-age` window) |
 | `fetch_internals.py --user H --since DATE` | one-time k-history backfill that switches contests to **exact** internal ratings (hours for whole fields, resumable, cached forever) |
 | `bench.py --contests ID` | measures predicted vs official deltas on that contest (exact-field validation) |
 | `verify.py` | validates the algorithm implementation against official `contest.ratingChanges` data |
@@ -122,6 +122,24 @@ seconds the second time. New virtuals are detected via `user.status`
 (`--refresh` re-reads your account data immediately, `--force` recomputes
 every contest; deleting the state file starts from scratch).
 
+### Round-age window (`--max-age`, default 1y)
+
+A virtual mixes two dates: when the round was **held** and when **you ran it**.
+A 2020 round done in 2026 has a rated range, a participant base and a problem
+set that describe nothing about today, so `virtual_history.py` and
+`suggest_problems.py` count a run only if the round was held at most
+`--max-age` before your run. Excluded runs are printed with both dates and
+their age (and marked `counted = no` in the CSV / `age_excluded` in the JSON):
+they contribute no rating change and are not in the suggestion pool; their
+performance is still computed and shown in the table and CSV, but they are
+left out of the rating chain and of both plots. The window is written in time units —
+`1y` (default), `6m`, `12w`, `90d`, or a bare number of days (months and years
+are fixed 365.25-day units) — and `--max-age off` restores the old
+"every virtual counts" career. On the current history the difference is not
+cosmetic: the simulated rating is 2154 with no limit, 1679 at 2y, 1650 at 1y,
+1600 at 6m (10 of 26 runs fall outside the one-year window, the oldest being a
+2355-day-old Round 643).
+
 ### Problem suggestions
 
 `suggest_problems.py` looks at every round you participated in **virtually**
@@ -135,7 +153,9 @@ difficulty, easiest first, up to `base + 400` by default — where *base* is
 the final rating of the virtual-history simulation (the rating-change chain;
 run `virtual_history.py` first to build/refresh it — `--start` overrides the
 chain start; without a state the internal rating is used with a note;
-`--rating` overrides everything). Adjust the window with `--threshold`, add a
+`--rating` overrides everything). The chain is re-walked here with the same
+`--max-age` window, so the base and the pool always come from the same set of
+rounds. Adjust the window with `--threshold`, add a
 floor with `--min`. A clickable CSV lands in `out/suggested_problems.csv`.
 
 ### Exact mode: true internal ratings

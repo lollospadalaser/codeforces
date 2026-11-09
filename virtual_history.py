@@ -3,7 +3,7 @@
 
 Usage:
   virtual_history.py [--handle H] [--since YYYY-MM-DD] [--start N]
-                     [--refresh] [--force] [--exact [--exact-limit N]]
+                     [--max-age 1y] [--refresh] [--force] [--exact [--exact-limit N]]
                      [--outdir out] [--no-plots]
 
 Series:
@@ -20,6 +20,12 @@ Series:
 
 Default = fast: the same-score calibration on the displayed field, which is the
 best-measuring variant (MAE 1.08 on 2100 targets). No downloads.
+
+--max-age (default 1y) decides which virtuals count: a run is valid only if the
+round was HELD at most that long before you ran it, so a 2020 round done today
+cannot move the simulated rating or feed the suggestion pool (it is listed as
+"not counted" with its age instead). Accepts 1y / 6m / 12w / 90d or a bare
+number of days; --max-age off restores the old "every virtual counts" career.
 
 --exact (opt-in) additionally fetches the k-histories of each graded contest's
 field and recomputes with true internal ratings - hours on a 15k-participant
@@ -42,7 +48,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from cflib import api, bands, internals, plotting, state  # noqa: E402
+from cflib import age, api, bands, internals, plotting, state  # noqa: E402
 
 
 def tz():
@@ -55,6 +61,10 @@ def tz():
 
 def fmt_dt(ts):
     return datetime.datetime.fromtimestamp(ts, tz=tz()).strftime('%Y-%m-%d %H:%M')
+
+
+def fmt_day(ts):
+    return datetime.datetime.fromtimestamp(ts, tz=tz()).strftime('%Y-%m-%d')
 
 
 def report_row(rec):
@@ -99,9 +109,22 @@ def finalize(rows, args, outdir):
     Called once per run, or twice with --exact: a fast preview before the long
     fetch and the final pass (exact where available) after it.
     """
-    start, chain_rows = state.chain(rows, start=args.start)
+    max_age = age.parse_max_age(args.max_age)
+    kept, too_old, unknown_age = age.split_rows(rows, max_age,
+                                                meta_fn=api.contest_meta)
+    for r in too_old:          # out of the career: no chain value at all
+        r['delta_sim'] = r['delta_would'] = None
+        r['rating_before'] = r['rating_after'] = None
+        r['rated'] = None
+    start, chain_rows = state.chain(kept, start=args.start)
     chain_ids = {id(r) for r in chain_rows}
-    ungraded = [r for r in rows if id(r) not in chain_ids]
+    ungraded = [r for r in kept if id(r) not in chain_ids]
+    if max_age:
+        print(f'max round age: {age.fmt_age(max_age)} - a virtual counts only if the '
+              f'round was held at most {age.fmt_age(max_age)} before you ran it '
+              f'({len(too_old)} run(s) outside the window; --max-age off = no limit)')
+    else:
+        print(f'max round age: no limit - every virtual counts ({len(rows)} run(s))')
 
     # One series only: every record already holds the field that was measured
     # to be the better one for its contest (state.compute_record), so there is
@@ -116,7 +139,8 @@ def finalize(rows, args, outdir):
                      'performance_zero_move', 'performance_raw', 'perf_need',
                      'cal_median', 'cal_n', 'inc1', 'inc2',
                      'rated', 'rated_band', 'delta_if_rated',
-                     'rating_before', 'delta_sim', 'rating_after'])
+                     'rating_before', 'delta_sim', 'rating_after',
+                     'round_age_days', 'counted'])
         for r in rows:
             wr.writerow([r.get('contestId'), r.get('date'), r.get('name'), r.get('type'),
                          r.get('graded'), r.get('style'), r.get('solved'), r.get('penalty'),
@@ -127,10 +151,13 @@ def finalize(rows, args, outdir):
                          (bands.fmt_band(r['band']) if r.get('band') else
                           ('' if r.get('delta_sim') is None else '0..inf')),
                          (r.get('delta_would') if r.get('delta_would') is not None else ''),
-                         r.get('rating_before'), r.get('delta_sim'), r.get('rating_after')])
+                         r.get('rating_before'), r.get('delta_sim'), r.get('rating_after'),
+                         r.get('age_days'),
+                         ('no (round too old)' if r.get('age_excluded') else 'yes')])
     json_path = os.path.join(outdir, 'virtual_history.json')
     with open(json_path, 'w') as fh:
         json.dump({'handle': args.handle, 'since': args.since,
+                   'max_age': args.max_age, 'max_age_seconds': max_age,
                    'rows': [report_row(r) for r in rows], 'start': start},
                   fh, indent=2, default=str)
 
@@ -174,7 +201,9 @@ def finalize(rows, args, outdir):
             res = f"{r['solved']}sol" + (f"/{r['penalty']}p" if r.get('penalty') is not None else
                                          (f"/{r['score']}pt" if r.get('score') is not None else ''))
         perf = f"{r['performance']:.0f}" if r.get('performance') is not None else '-'
-        if r.get('delta_sim') is None:
+        if r.get('age_excluded'):
+            delta = 'skipped'
+        elif r.get('delta_sim') is None:
             delta = '-'
         elif r.get('rated', True):
             delta = f"{r['delta_sim']:+d}"
@@ -199,6 +228,17 @@ def finalize(rows, args, outdir):
                     if unknown else f'rated range {bands.fmt_band((lo, hi))}')
             print(f"  {r['contestId']}: {what}, "
                   f"your simulated rating {r['rating_before']:.0f}{would}")
+    if too_old:
+        print()
+        print(f'not counted (the round was older than {age.fmt_age(max_age)} when you ran it: '
+              f'no rating contribution, not in the suggestion pool):')
+        for r in sorted(too_old, key=lambda x: -(x.get('age_days') or 0)):
+            print(f"  {r['contestId']} {r['name'][:44]:44s} held "
+                  f"{fmt_day(r['contest_start_ts'])}  ran {fmt_day(r['date_ts'])}  "
+                  f"age {r['age_days']:.0f}d")
+        print('  include them with --max-age off')
+    if unknown_age:
+        print(f'note: {unknown_age} run(s) kept with an unknown date - age check skipped')
     if chain_rows:
         print()
         print(f"simulated rating after the last virtual: {chain_rows[-1]['rating_after']:.0f}"
@@ -234,6 +274,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--handle', default='lollospadalaser')
     ap.add_argument('--since', default=None, help='YYYY-MM-DD (inclusive)')
+    ap.add_argument('--max-age', default='1y',
+                    help="how old a round may be when you run it: a virtual counts "
+                         "only if the round was held at most this long before your run "
+                         "(default 1y; 6m/12w/90d or a bare number of days; 'off' = "
+                         "no limit, the old behaviour)")
     ap.add_argument('--start', type=float, default=None,
                     help='starting rating for the chain (default: the first performance)')
     ap.add_argument('--field-add', type=float, default=0.0,
@@ -256,6 +301,10 @@ def main():
     ap.add_argument('--exact-limit', type=int, default=None,
                     help='cap k-history fetches per run (re-run to continue)')
     args = ap.parse_args()
+    try:                       # fail on a bad --max-age before doing any work
+        age.parse_max_age(args.max_age)
+    except ValueError as exc:
+        sys.exit(str(exc))
 
     outdir = args.outdir or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'out')
     os.makedirs(outdir, exist_ok=True)
