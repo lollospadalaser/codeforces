@@ -5,8 +5,11 @@ Rules:
   * only rounds starting on/after --since; the default window is exactly ONE
     YEAR before the day the script runs (rolling, no fixed date to maintain);
   * with --first the draw is replaced by the EARLIEST eligible round at/after
-    --since (chronological catch-up); --count N then takes the next N earliest;
-  * only the requested division (default: any);
+    --since (chronological catch-up), across EVERY selected division at once;
+    --count N then takes the next N earliest;
+  * only the requested division(s) (default: any); several are allowed, given
+    comma-separated (--div div2,edu) or space-separated (--div div2 edu), and
+    the pool is their union;
   * only rounds where you have solved ZERO problems (any verdict-OK submission
     counts, practice/virtual included);
   * a Div. 2 pick is never a round that was also used for a Div. 1 - split legs
@@ -25,8 +28,9 @@ Examples
   pick_contest.py                          # random round of any division
   pick_contest.py --first                  # earliest round in the last year
   pick_contest.py --first --since 2022-01-01 --div div2   # first unsolved Div. 2
+  pick_contest.py --div div2,edu --first   # first unsolved Div. 2 OR Educational
   pick_contest.py --div div2 --since 2020-01-01
-  pick_contest.py --div div3 div4 --count 3
+  pick_contest.py --div div3 div4 --count 3   # spaces work too
   pick_contest.py --list                   # the whole eligible pool
   pick_contest.py --refresh                # rebuild the local index
   pick_contest.py --min-duration 150       # only rounds of 2h30 or longer
@@ -46,6 +50,27 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUTDIR = os.path.join(HERE, 'out')
 STATE_PATH = os.path.join(OUTDIR, 'pick_state.json')
 STATE_VERSION = 1
+
+# every value --div understands; 'any' is the umbrella over the rated series
+DIVISIONS: tuple[str, ...] = ('div1', 'div2', 'div3', 'div4', 'edu',
+                              'combined', 'other', 'any')
+RATED_SERIES: tuple[str, ...] = ('div1', 'div2', 'div3', 'div4', 'edu',
+                                 'combined')
+
+
+def parse_divs(values):
+    """'div2,edu' / 'div2 edu' / 'div2, edu' -> ['div2', 'edu'].
+
+    Both separators are accepted so that the atcoder habit (apick.py --type
+    abc,arc) and the original space-separated form keep working. Order is kept,
+    duplicates are dropped."""
+    out = []
+    for token in values or []:
+        for part in token.split(','):
+            part = part.strip().lower()
+            if part and part not in out:
+                out.append(part)
+    return out
 
 
 def division_of(name):
@@ -286,10 +311,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--handle', default='lollospadalaser')
-    ap.add_argument('--div', nargs='+', default=['any'],
-                    choices=['div1', 'div2', 'div3', 'div4', 'edu', 'combined',
-                             'other', 'any'],
-                    help='division(s) to draw from (default: any)')
+    ap.add_argument('--div', nargs='+', default=['any'], metavar='DIV',
+                    help='division(s) to draw from, comma or space separated '
+                         '(e.g. --div div2,edu). Values: '
+                         + ', '.join(DIVISIONS) + ' (default: any)')
     ap.add_argument('--since', default=None,
                     help='earliest date, YYYY-MM-DD (default: exactly one year '
                          'before today)')
@@ -312,14 +337,24 @@ def main():
     ap.add_argument('--json', action='store_true')
     args = ap.parse_args()
 
+    # --div accepts a comma- and/or space-separated list; validate by hand so
+    # the error names the offending token instead of argparse's generic message.
+    wanted = parse_divs(args.div)
+    unknown = [d for d in wanted if d not in DIVISIONS]
+    if unknown:
+        ap.error('unknown --div value(s): ' + ', '.join(unknown)
+                 + ' (choose from ' + ', '.join(DIVISIONS) + ')')
+    if not wanted:
+        ap.error('--div needs at least one value')
+
     # 'any' covers every real rated series; 'other' (ICPC finals, marathons,
     # special rounds) is ~40% unrated, so it must be asked for explicitly.
-    if 'any' in args.div:
-        divs = ['div1', 'div2', 'div3', 'div4', 'edu', 'combined']
-        if 'other' in args.div:
+    if 'any' in wanted:
+        divs = list(RATED_SERIES)
+        if 'other' in wanted:
             divs.append('other')
     else:
-        divs = args.div
+        divs = wanted
     since = parse_date(args.since or default_since())
     if not args.since:
         print(f'window: rounds from {since:%Y-%m-%d} onward (default = one year '

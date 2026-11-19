@@ -330,15 +330,22 @@ undocumented adjustment described in `RESEARCH_hidden_layer.md`.
 pick_contest.py                              # random round, any division
 pick_contest.py --first                      # earliest unsolved round from --since
 pick_contest.py --first --since 2022-01-01 --div div2   # first unsolved Div. 2
+pick_contest.py --div div2,edu --first       # first unsolved Div. 2 OR Educational
 pick_contest.py --div div2 --since 2020-01-01
-pick_contest.py --div div3 div4 --count 3
+pick_contest.py --div div3 div4 --count 3    # spaces work too
 pick_contest.py --list                       # the whole eligible pool
 ```
 
+`--div` takes several divisions at once, comma-separated (`--div div2,edu`, the
+same shape as `apick.py --type abc,arc`) or space-separated (`--div div2 edu`):
+the pool is their union, and `--first` orders that whole union chronologically,
+so a mixed selection hands back the earliest round of *any* selected series,
+not the earliest of each.
+
 Rules: finished rounds only, starting on/after `--since` (default: exactly one
 year before the day the script runs, so the window rolls forward on its own),
-in the requested division (default any), with zero accepted submissions from the
-handle (any verdict-OK submission counts, practice/virtual included), and **a
+in the requested division(s) (default any), with zero accepted submissions from
+the handle (any verdict-OK submission counts, practice/virtual included), and **a
 Div. 2 pick is never a round that also had a Div. 1** - split legs and
 `Div. 1 + Div. 2` rounds are excluded by matching the round name before the
 bracket. Educational rounds are their own series (`--div edu`), not Div. 2.
@@ -359,7 +366,9 @@ then is the index rebuilt. Rated-ness is fetched once per contest, ever.
 
 Verified against the API (2019-01-01 onward): Div. 2 pool 244 with **0 rounds
 that also ran a Div. 1** and **0 with a solved problem**; pools div1 140,
-div3 121, div4 26, edu 124, combined 61.
+div3 121, div4 26, edu 124, combined 61. Mixed selections (2025-01-01 onward):
+`--div div2,edu` = 72 rounds [div2 52, edu 20] and the full explicit list
+`div1,div2,div3,div4,edu,combined` gives exactly the same 154 rounds as `any`.
 
 ### Rated ranges (division limits)
 
