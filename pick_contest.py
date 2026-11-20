@@ -15,7 +15,11 @@ Rules:
   * a Div. 2 pick is never a round that was also used for a Div. 1 - split legs
     ("Codeforces Round NNN (Div. 1)" + "(Div. 2)") and "Div. 1 + Div. 2" rounds
     are excluded by matching the round name before the bracket;
+  * Codeforces Global Rounds are their own series ('global'), so they are never
+    mixed into 'combined' (Div. 1 + Div. 2) or 'div2' draws; 'any' includes them;
   * unrated rounds are skipped by default;
+  * optionally bounded above with --until (inclusive), so a fixed window such
+    as --since 2019-01-01 --until 2024-12-31 can be replayed;
   * optionally filtered by duration (e.g. --min-duration 150 for 2h30+); by
     default there is no duration filter.
 
@@ -31,6 +35,7 @@ Examples
   pick_contest.py --div div2,edu --first   # first unsolved Div. 2 OR Educational
   pick_contest.py --div div2 --since 2020-01-01
   pick_contest.py --div div3 div4 --count 3   # spaces work too
+  pick_contest.py --div div2,edu --since 2019-01-01 --until 2024-12-31 --first
   pick_contest.py --list                   # the whole eligible pool
   pick_contest.py --refresh                # rebuild the local index
   pick_contest.py --min-duration 150       # only rounds of 2h30 or longer
@@ -53,9 +58,9 @@ STATE_VERSION = 1
 
 # every value --div understands; 'any' is the umbrella over the rated series
 DIVISIONS: tuple[str, ...] = ('div1', 'div2', 'div3', 'div4', 'edu',
-                              'combined', 'other', 'any')
+                              'combined', 'global', 'other', 'any')
 RATED_SERIES: tuple[str, ...] = ('div1', 'div2', 'div3', 'div4', 'edu',
-                                 'combined')
+                                 'combined', 'global')
 
 
 def parse_divs(values):
@@ -75,10 +80,14 @@ def parse_divs(values):
 
 def division_of(name):
     """Educational rounds say "(Rated for Div. 2)" but are their own series, so
-    they are classified before the Div. 2 test."""
+    they are classified before the Div. 2 test. Global Rounds are likewise their
+    own series, tested before 'Div. 1 + Div. 2': they rate everyone like a
+    combined round, but they are a distinct, sponsored series."""
     n = name or ''
     if 'Educational' in n:
         return 'edu'
+    if 'Global Round' in n:
+        return 'global'
     if 'Div. 1 + Div. 2' in n or 'Div.1 + Div.2' in n:
         return 'combined'
     if 'Div. 4' in n:
@@ -90,6 +99,13 @@ def division_of(name):
     if 'Div. 1' in n and 'Div. 2' not in n:
         return 'div1'
     return 'other'
+
+
+def virtual_url(cid):
+    """Direct link that registers a VIRTUAL (out-of-contest) participation for
+    this round - the contest page only offers the normal registration by hand,
+    and the practice flow wants to open virtual registration straight away."""
+    return f'https://codeforces.com/contestRegistration/{cid}/virtual/true'
 
 
 def base_name(name):
@@ -234,19 +250,24 @@ def solved_index(handle, refresh=False, verbose=True):
 # pool
 # --------------------------------------------------------------------------- #
 def candidates(divisions, since, handle, refresh=False, verbose=True,
-               min_minutes=None, max_minutes=None):
+               min_minutes=None, max_minutes=None, until=None):
     contests = [c for c in api.contest_list()
                 if c.get('phase') == 'FINISHED' and c.get('startTimeSeconds')]
     contests.sort(key=lambda c: c['startTimeSeconds'])
     bases_with_div1 = {base_name(c['name']) for c in contests
-                       if division_of(c['name']) in ('div1', 'combined')}
+                       if division_of(c['name']) in ('div1', 'combined', 'global')}
     solved = solved_index(handle, refresh=refresh, verbose=verbose)
 
-    out, dropped = [], {'date': 0, 'division': 0, 'solved': 0, 'shared': 0,
-                        'duration': 0}
+    out, dropped = [], {'date': 0, 'until': 0, 'division': 0, 'solved': 0,
+                        'shared': 0, 'duration': 0}
     for c in contests:
         if c['startTimeSeconds'] < since.timestamp():
             dropped['date'] += 1
+            continue
+        # inclusive upper bound: a contest starting exactly at midnight of
+        # --until is inside the window
+        if until is not None and c['startTimeSeconds'] > until.timestamp():
+            dropped['until'] += 1
             continue
         div = division_of(c['name'])
         if divisions and div not in divisions:
@@ -269,7 +290,8 @@ def candidates(divisions, since, handle, refresh=False, verbose=True,
             continue
         out.append(c)
     if verbose:
-        print('excluded: {date} before date, {division} other division, '
+        print('excluded: {date} before date, {until} after until, '
+              '{division} other division, '
               '{duration} by duration, {solved} already solved, {shared} shared '
               'with Div. 1'.format(**dropped), file=sys.stderr)
     return out
@@ -318,6 +340,9 @@ def main():
     ap.add_argument('--since', default=None,
                     help='earliest date, YYYY-MM-DD (default: exactly one year '
                          'before today)')
+    ap.add_argument('--until', default=None, metavar='YYYY-MM-DD',
+                    help='--until bounds the window from above (inclusive); '
+                         'default: no bound')
     ap.add_argument('--count', type=int, default=1, help='how many different rounds')
     ap.add_argument('--first', action='store_true',
                     help='take the EARLIEST eligible round at/after --since instead '
@@ -356,11 +381,17 @@ def main():
     else:
         divs = wanted
     since = parse_date(args.since or default_since())
+    # the whole --until DAY counts, not just its first instant: parse_date gives
+    # midnight UTC, so a round starting at 14:35 that day must still be inside
+    until = (parse_date(args.until) + datetime.timedelta(days=1)) if args.until else None
     if not args.since:
         print(f'window: rounds from {since:%Y-%m-%d} onward (default = one year '
               f'before today; --since to override)', file=sys.stderr)
+    if until is not None:
+        print(f'window: up to {until:%Y-%m-%d} inclusive (--until)', file=sys.stderr)
     pool = candidates(divs, since, args.handle, refresh=args.refresh,
-                      min_minutes=args.min_duration, max_minutes=args.max_duration)
+                      min_minutes=args.min_duration, max_minutes=args.max_duration,
+                      until=until)
 
     if not pool:
         sys.exit('no eligible round - loosen --since/--div or check the handle')
@@ -390,14 +421,14 @@ def main():
                            'division': division_of(c['name']),
                            'durationSeconds': c.get('durationSeconds'),
                            'duration': fmt_duration(c.get('durationSeconds')),
-                           'url': f'https://codeforces.com/contest/{c["id"]}'}
+                           'url': virtual_url(c['id'])}
                           for c in picked], indent=2))
         return
     print(f'\n{len(pool)} eligible round(s) [{summary}]; '
           f'{"first" if args.first else "drawing"} {len(picked)}:\n')
     for c in sorted(picked, key=lambda c: c['startTimeSeconds']):
         print('  ' + describe(c))
-        print(f'         https://codeforces.com/contest/{c["id"]}')
+        print(f'         {virtual_url(c["id"])}')
 
 
 if __name__ == '__main__':
