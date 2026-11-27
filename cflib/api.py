@@ -309,8 +309,17 @@ def rating_changes(cid, refresh=False):
     return result
 
 
-def contest_status(cid, handle=None):
-    """All submissions of a contest (or just one handle's). Works for gym too."""
+def contest_status(cid, handle=None, refresh=False):
+    """All submissions of a contest (or just one handle's). Works for gym too.
+
+    A VIRTUAL row with no `verdict` (*absent*, not `WA`) means that submission is
+    STILL BEING JUDGED, and Codeforces serves such rows while it works. That body
+    is PROVISIONAL: `contest.status` is cached forever, so a mid-judging body used
+    to freeze a half-scored virtual for good (measured 2026-11-27: contest 1660 was
+    cached with 4 verdict-less rows, and the next run scored only A,B,C of 7 ACs).
+    A cached body that still carries an unjudged virtual row is therefore a MISS:
+    refetch once, and the fresh body overwrites the cache.
+    """
     params = {'contestId': int(cid)}
     if handle:
         params['handle'] = handle
@@ -320,4 +329,23 @@ def contest_status(cid, handle=None):
         return None
     if r.get('status') != 'OK':
         return None
-    return r.get('result') or []
+    rows = r.get('result') or []
+    if not refresh and _unjudged(rows):
+        try:
+            again = _call('contest.status', params, refresh=True)
+        except ApiError:
+            return rows
+        if again.get('status') == 'OK' and not _unjudged(again.get('result') or []):
+            return again.get('result') or []
+        rows = again.get('result') or rows
+    return rows
+
+
+def _unjudged(rows):
+    """Does this status body hold a virtual row whose verdict is not in yet?"""
+    for s in rows or []:
+        if (s.get('author') or {}).get('participantType') != 'VIRTUAL':
+            continue
+        if s.get('verdict') is None:
+            return True
+    return False

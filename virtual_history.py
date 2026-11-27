@@ -95,6 +95,11 @@ def retry_pending(rec, cid, now):
     and never for rounds that are genuinely unrated/gym or from long ago."""
     if rec is None or rec.get('graded'):
         return False
+    if rec.get('provisional'):
+        # HIS submissions were still being judged, not the round's rating update:
+        # the age rule below must not apply (an old round virtualed today would
+        # never be retried), only the throttle does.
+        return (now - (rec.get('computed_at') or 0)) > PENDING_RETRY_S
     if rec.get('api_error'):      # network blip: retry, it is not a verdict
         return (now - (rec.get('computed_at') or 0)) > PENDING_RETRY_S
     end = contest_end_ts(cid)

@@ -39,9 +39,14 @@ def virtual_result(cid, handle, standings_result=None):
         ac = None
         rej = 0
         for s in lst:
-            if s['verdict'] == 'OK' and ac is None:
+            # verdict is ABSENT (not 'WA') while Codeforces is still judging that
+            # submission: JSON has no null, so a raw s['verdict'] raised KeyError
+            # and killed the whole run (contest 1660, 2026-11-27). An unjudged row
+            # is neither an AC nor a reject; it is counted in `pending` below.
+            v = s.get('verdict')
+            if v == 'OK' and ac is None:
                 ac = s['relativeTimeSeconds']
-            elif ac is None and s['verdict'] != 'OK':
+            elif ac is None and v and v != 'OK':
                 rej += 1
         if ac is not None:
             solved_time[idx] = ac
@@ -54,6 +59,7 @@ def virtual_result(cid, handle, standings_result=None):
         'ac_times': solved_time,
         'rejects': rejects,
         'n_virtual_submissions': len(vs),
+        'pending': sum(1 for s in vs if s.get('verdict') is None),
         'first_ts': min(s['creationTimeSeconds'] for s in vs),
         'last_ts': max(s['creationTimeSeconds'] for s in vs),
     }

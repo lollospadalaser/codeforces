@@ -167,7 +167,7 @@ def main():
         print(f'no submissions found for {args.handle}')
         return
     solved = {(s['contestId'], s['problem']['index'])
-              for s in subs if s['verdict'] == 'OK'}
+              for s in subs if s.get('verdict') == 'OK'}
 
     vcs = api.virtual_contests(args.handle, ttl=0 if args.refresh else 600)
     dropped_old = []

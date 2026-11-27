@@ -135,6 +135,18 @@ def compute_record(cid, handle, field_add=0.0, do_calibrate=True, max_cal=120,
     if result is None:
         rec['note'] = 'no virtual submissions found'
         return rec
+    if result.get('pending'):
+        # His own submissions are still being judged. Scoring them now would be a
+        # half-result (the 1660 case: 3 of 7 ACs), so the round stays OUT of the
+        # chain with an explicit reason and is recomputed by retry_pending.
+        rec.update({
+            'graded': False,
+            'provisional': True,
+            'n_virtual_submissions': result.get('n_virtual_submissions'),
+            'note': f"{result['pending']} of {result.get('n_virtual_submissions')} virtual "
+                    f"submission(s) still being judged by Codeforces - rerun later",
+        })
+        return rec
     rec.update({
         'style': result['style'],
         'solved': len(result['solved']),
