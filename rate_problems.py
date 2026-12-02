@@ -202,10 +202,10 @@ def parse_contest(raw):
 def contest_table(raw):
     """Every problem of ONE contest, including the ones CF has not rated yet.
 
-    The batch path behind suggest_problems.py can only rank problems Codeforces
-    already numbered (it skips `rating is None`), which is useless for a fresh
-    round: the whole field is unpublished and the fit is the only information
-    there is."""
+    A fresh round is exactly the case where the whole field is unpublished: the
+    fit is the only information there is, so those problems are shown as
+    predictions (the batch path in cflib.problem_ratings rates them the same
+    way, category 'unpublished')."""
     cid = parse_contest(raw)
     standings = api.contest_standings(cid)
     changes = api.rating_changes(cid)
@@ -218,11 +218,18 @@ def contest_table(raw):
     counts = problem_ratings.solvers_by_problem(standings)
     probs = standings['problems']
     pub_n = sum(1 for p in probs if p.get('rating') is not None)
+    fits = [problem_ratings.fit_rating(field, counts[i] if i < len(counts) else 0)
+            for i in range(len(probs))]
+    n_pred = sum(1 for p, f in zip(probs, fits)
+                 if p.get('rating') is None and f is not None)
     print(f'{cid}  {standings["contest"]["name"]}')
     print(f'  rated field : {len(field)} participants')
     print(f'  published   : {pub_n}/{len(probs)} problems have a CF rating'
           + ('  (this round\'s numbers are not out yet, so every estimate is the '
              'pure fit)' if pub_n == 0 else ''))
+    if n_pred:
+        print(f'  predictions : {n_pred}/{len(probs)} problems -> pure solver fit '
+              f'(no CF rating yet)')
     acc = bucket_table()
     if acc:
         print('  error bar (fit vs published on his rounds, by in-contest solvers):')
@@ -236,7 +243,7 @@ def contest_table(raw):
     for i, p in enumerate(probs):
         S = counts[i] if i < len(counts) else 0
         published = p.get('rating')
-        fit = problem_ratings.fit_rating(field, S)
+        fit = fits[i]
         if fit is None:
             est = float(published) if published is not None else None
             sd = None
@@ -265,9 +272,7 @@ def contest_table(raw):
               f'{(f"{sd:.0f}" if sd is not None else "-"):>5}'
               f'{S:>9}{share:>8}'
               f'{(f"{w:.2f}" if w is not None else "-"):>6}  {cat}')
-    fits = [(p.get('index'), problem_ratings.fit_rating(field, counts[i]))
-            for i, p in enumerate(probs)]
-    got = [(k, v) for k, v in fits if v is not None]
+    got = [(p.get('index'), f) for p, f in zip(probs, fits) if f is not None]
     if len(got) >= 2:
         print()
         print('  spread: ' + ', '.join(f'{k}={v:.0f}' for k, v in got))
@@ -320,8 +325,8 @@ def main():
         buckets = {'150+': [], '50-149': [], '20-49': [], '<20': []}
         for rec in table.values():
             s, pub, est = rec['solvers'], rec['published'], rec['est']
-            if rec['fit'] is None:
-                continue
+            if rec['fit'] is None or pub is None:
+                continue        # an unpublished problem has no number to reproduce
             key = '150+' if s >= 150 else ('50-149' if s >= 50 else ('20-49' if s >= 20 else '<20'))
             buckets[key].append(rec['fit'] - pub)
         print(f'\nreproduction of the published rating (fit - published):')
@@ -334,9 +339,11 @@ def main():
         return
 
     suspects = [r for r in table.values() if r['category'] == 'suspect']
+    n_pred = sum(1 for r in table.values() if r['category'] == 'unpublished')
     print(f'\n{len(table)} problems rated, {len(suspects)} suspect '
           f'(solvers < {problem_ratings.MIN_SOLVERS} or |est-published| >= '
-          f'{problem_ratings.SUSPECT_DELTA})')
+          f'{problem_ratings.SUSPECT_DELTA})'
+          + (f', {n_pred} predictions (no published rating yet)' if n_pred else ''))
 
     if args.show or args.suspects:
         items = sorted(table.items(),
@@ -348,7 +355,8 @@ def main():
         for key, r in items:
             fit = '-' if r['fit'] is None else f"{r['fit']:.0f}"
             sd = '-' if r['sd'] is None else f"{r['sd']:.0f}"
-            print(f"{key:<10}{r['published']:>6}{fit:>6}{r['est']:>6.0f}{sd:>5}"
+            pub = '-' if r['published'] is None else f"{r['published']:>6}"
+            print(f"{key:<10}{pub:>6}{fit:>6}{r['est']:>6.0f}{sd:>5}"
                   f"{r['solvers']:>6}  {r['category']}")
 
 

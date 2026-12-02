@@ -249,17 +249,58 @@ def contest_standings(cid, refresh=False):
     hundreds+ rows, so a tiny cached payload is a degraded response and gets
     refetched once. A 5 KB stub once made a 15k-person round look like it had no
     data at all: coverage 0.0003, every problem "no samples", and a performance
-    of 776 instead of 1680."""
+    of 776 instead of 1680.
+
+    A finished, non-gym round whose problems carry NO 'rating' is PROVISIONAL,
+    not a conclusion: that is exactly what the post-round window looks like while
+    Codeforces has not run the rating update yet, and the cached body never gains
+    the ratings by itself. Such a copy older than NEGATIVE_TTL is refetched once
+    (the fresh body overwrites it), the same way a negative ratingChanges answer
+    is retried - otherwise a round polled right after it ended stays unrated for
+    ever."""
+    key = f'contest.standings__contestId={int(cid)}'
+    path = _cache_path(key)
+    retry_old = None
+    if not refresh:
+        try:
+            if (time.time() - os.path.getmtime(path) > NEGATIVE_TTL
+                    and _unpublished_standings(path, cid)):
+                retry_old = _read_cache(path)   # keep it if the retry is refused
+                refresh = True
+        except OSError:
+            pass
     try:
-        r = _call('contest.standings', {'contestId': int(cid)}, refresh=refresh)
+        r = _call('contest.standings', {'contestId': int(cid)}, cache_key=key,
+                  refresh=refresh)
         rows = (r.get('result') or {}).get('rows') or []
         if 0 < len(rows) < MIN_PLAUSIBLE and int(cid) < 100000:   # not a gym
-            r = _call('contest.standings', {'contestId': int(cid)}, refresh=True)
+            r = _call('contest.standings', {'contestId': int(cid)}, cache_key=key,
+                      refresh=True)
     except ApiError:
         return None
     if r.get('status') != 'OK':
+        if retry_old is not None and retry_old.get('status') == 'OK':
+            # an API refusal (e.g. call limit) must not trade a usable body for
+            # a FAILED marker: put the old copy back and serve it
+            _write_cache(path, retry_old)
+            return retry_old['result']
         return None
     return r['result']
+
+
+def _unpublished_standings(path, cid):
+    """True when a cached standings body is the provisional post-round shape:
+    FINISHED non-gym round, problems listed, none of them rated yet."""
+    d = _read_cache(path)
+    if d is None or d.get('status') != 'OK':
+        return False
+    res = d.get('result') or {}
+    probs = res.get('problems') or []
+    if not probs or any(p.get('rating') is not None for p in probs):
+        return False
+    if int(cid) >= 100000:                    # gym: no ratings by design
+        return False
+    return (res.get('contest') or {}).get('phase') == 'FINISHED'
 
 
 def _negative_rating_changes(path):

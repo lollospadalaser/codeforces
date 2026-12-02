@@ -25,8 +25,16 @@ Categories (thresholds fixed by Lollo 2026-10-23):
     normal   everything else
 Problems with zero in-contest solvers get est = None (unratable, never suggested).
 
+A problem Codeforces has not rated yet (a fresh round: the API omits `rating`
+until its rating update runs) falls back to the FIT alone: category
+'unpublished', published None, est == fit. A missing published value is only a
+fallback, never a replacement - every run asks for it again.
+
 Cache: out/problem_ratings.json, per contest, refreshed after REFRESH_DAYS or on
---refresh (Codeforces does revise published ratings over time).
+--refresh (Codeforces does revise published ratings over time). A contest with
+any 'unpublished' problem is provisional and re-derived after
+UNPUBLISHED_TTL_HOURS instead, so the published numbers are picked up soon after
+Codeforces publishes them.
 """
 import datetime as dt
 import json
@@ -38,6 +46,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = os.path.join(HERE, 'out', 'problem_ratings.json')
 VERSION = 1
 REFRESH_DAYS = 30
+UNPUBLISHED_TTL_HOURS = 12   # fit-only records stay provisional: poll for the real number
 FULL_SAMPLE = 150.0     # at/above this, published wins
 MIN_SOLVERS = 20        # below this, the published rating cannot be trusted
 SUSPECT_DELTA = 300     # |est - published| beyond this = suspect
@@ -110,7 +119,18 @@ def estimate_contest(cid):
         published = p.get('rating')
         S = counts[i] if i < len(counts) else 0
         fit = fit_rating(field, S)
-        if not published:
+        if published is None:
+            # Codeforces has not published a rating yet: there is nothing to
+            # blend toward, so the fit IS the answer (and stays a fallback - the
+            # next build() asks for the published number again).
+            if fit is None:
+                continue                 # S <= 0 or everyone solved it: unratable
+            hi_fit = fit_rating(field, S + 1) or fit
+            lo_fit = fit_rating(field, S - 1) or fit
+            out.append({'index': p.get('index'), 'published': None,
+                        'fit': round(fit, 1), 'est': round(fit, 1),
+                        'sd': round(abs(hi_fit - lo_fit) / 2.0, 1),
+                        'solvers': S, 'category': 'unpublished'})
             continue
         if fit is None:
             est = float(published)
@@ -141,8 +161,16 @@ def build(cids, refresh=False, verbose=True):
     for cid in cids:
         rec = contests.get(str(cid))
         if rec and not refresh:
-            age = (now - dt.datetime.fromisoformat(rec['built_at'])).days
-            if age < REFRESH_DAYS:
+            age = now - dt.datetime.fromisoformat(rec['built_at'])
+            # a record holding a fit-only problem is PROVISIONAL: Codeforces
+            # publishes the real number later, so it is re-derived on the short
+            # TTL instead of the normal freshness window.
+            if any(p.get('category') == 'unpublished'
+                   for p in rec.get('problems') or []):
+                stale = age >= dt.timedelta(hours=UNPUBLISHED_TTL_HOURS)
+            else:
+                stale = age >= dt.timedelta(days=REFRESH_DAYS)
+            if not stale:
                 continue
         todo.append(cid)
     for n, cid in enumerate(todo, 1):

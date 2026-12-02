@@ -27,6 +27,11 @@ with a "[CF 2100 but ~2792 (5 solvers)]" note, and listed separately when the
 estimate puts them outside the window - Round 961 problem G is published 2100,
 really ~2790.
 
+A problem Codeforces has not rated yet (a fresh round: every `rating` is
+absent) is suggested from the fit alone, marked "[fit 1740, no CF rating]" and
+never counted as suspect - there is no published value to distrust. Those are
+predictions: the published number wins as soon as Codeforces publishes it.
+
 base rating = the final rating of the virtual-history simulation (the
 rating-change chain built by virtual_history.py; run it first to create or
 refresh the state). --rating N overrides it; if no simulation state exists
@@ -227,12 +232,17 @@ def main():
             published = p.get('rating')
             if published is None:
                 published = ps_index.get((cid, idx))
-            if published is None:
-                unrated_skipped += 1
-                continue
             rec = ratings.get(key) or {}
             est = rec.get('est')
             category = rec.get('category', 'normal')
+            if published is None:
+                # Codeforces has no rating yet: the solver fit is the only
+                # number there is, so it decides eligibility (category
+                # 'unpublished' in the cache). Still not suspect - nothing to
+                # distrust - and out of reach of --by published.
+                if category != 'unpublished' or est is None:
+                    unrated_skipped += 1
+                    continue
             if category == 'suspect' and args.strict:
                 if published <= upper and est is not None and est > upper:
                     suspect_outside.append((est, published, cid, idx, p.get('name') or '',
@@ -240,7 +250,10 @@ def main():
                 window_skipped += 1
                 continue
             # the estimate decides eligibility unless --by published
-            rate = est if (args.by == 'est' and est is not None) else published
+            if category == 'unpublished':
+                rate = est
+            else:
+                rate = est if (args.by == 'est' and est is not None) else published
             if rate > upper or (args.min is not None and rate < args.min):
                 if category == 'suspect' and published <= upper and est and est > upper:
                     suspect_outside.append((est, published, cid, idx, p.get('name') or '',
@@ -273,20 +286,28 @@ def main():
           f'({solved_excluded} already solved, {unrated_skipped} without difficulty rating, '
           f'{window_skipped} outside the window)')
     n_suspect = sum(1 for s in sugg if s['category'] == 'suspect')
+    n_unpub = sum(1 for s in sugg if s['category'] == 'unpublished')
     print(f'suggestions        : {len(sugg)} problems sorted by '
           f'{("estimated" if args.by == "est" else "published")} difficulty'
           + (f' ({n_suspect} flagged as unreliable published rating)' if n_suspect else ''))
+    if n_unpub:
+        print(f'{n_unpub} problem(s) have no published rating yet — '
+              f'rated by the solver fit')
     if removed_hits:
         print(f'removed by you     : {removed_hits} problems hidden (--list-removed)')
     print()
     if not shown:
         print('  (nothing left — nice, everything in range is done!)')
     n_moved = 0
+    n_fit = 0
     for s in shown:
         url = f'https://codeforces.com/contest/{s["cid"]}/problem/{s["idx"]}'
         note = ''
         est, pub = s.get('est'), s['published']
-        if s['category'] == 'suspect':
+        if s['category'] == 'unpublished':
+            note = f'  [fit {est:.0f}, no CF rating]'
+            n_fit += 1
+        elif s['category'] == 'suspect':
             note = (f'  [CF {pub} but ~{est:.0f} ({s["solvers"]} solvers)]')
             n_moved += 1
         elif est is not None and abs(est - pub) >= 1:
@@ -299,13 +320,17 @@ def main():
     if shown:
         print()
         print('  how to read the number:')
-        print(f'    no bracket        = Codeforces\' published rating: {len(shown) - n_moved} '
+        print(f'    no bracket        = Codeforces\' published rating: '
+              f'{len(shown) - n_moved - n_fit} '
               f'problems, either {int(problem_ratings.FULL_SAMPLE)}+ solvers (the fit agrees '
               f'with CF there) or no field to fit')
         print(f'    [CF x]            = our estimate moved it: {n_moved} problems '
               f'(between {problem_ratings.MIN_SOLVERS} and '
               f'{int(problem_ratings.FULL_SAMPLE)} solvers)')
         print('    [CF x but ~y (...)] = published rating untrustworthy (suspect)')
+        if n_fit:
+            print(f'    [fit x, no CF rating] = Codeforces has not published one yet: '
+                  f'{n_fit} problems, the fit is the number')
 
     if suspect_outside:
         suspect_outside.sort(key=lambda t: -t[0])
