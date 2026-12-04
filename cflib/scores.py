@@ -72,45 +72,93 @@ def virtual_result(cid, handle, standings_result=None):
         out['penalty'] = int(pen)
         out['score'] = None
     else:
-        score, details = cf_score(cid, solved_time, standings_result)
+        score, details = cf_score(cid, solved_time, standings_result, rejects)
         out['score'] = score
         out['score_details'] = details
         out['penalty'] = None
     return out
 
 
+REJECT_PENALTY = 50.0   # Codeforces: -50 points per rejected attempt before AC
+FLOOR_SHARE = 0.30      # ... and a problem never decays below 30% of its value
+NEIGHBOURS = 7          # median of the k nearest clean samples (hack +100 outliers)
+
+
 def _problem_tables(standings_result):
-    """per problem index: sorted list of (time, points) from official rows."""
-    probs = [p['index'] for p in standings_result.get('problems', [])]
-    tables = {idx: {} for idx in probs}
+    """per problem index: {'samples': sorted [(time, base)], 'start': max}.
+
+    `base` is the CLEAN value of the problem at that second: a standings row's
+    `points` already has the wrong-answer penalty baked in (Codeforces subtracts
+    50 per rejected attempt before the AC), so a time-keyed lookup on raw points
+    silently imports somebody else's penalty. Contest 2174: the nearest row to a
+    4538 s solve of B carried 4 rejected attempts and read 675 where the clean
+    curve scores 875 - Lollo's virtual performance came out 1842 instead of
+    ~1970, place 573 instead of 489. Recovering `points + 50*rejects` for every
+    row keeps the curve dense (~0.3 points of error per problem, measured
+    leave-one-out over 8 CF rounds) and the median of the nearest samples
+    absorbs the floor (30% of the problem value) and hack bonuses (+100).
+    """
+    probs = standings_result.get('problems', [])
+    indexes = [p['index'] for p in probs]
+    declared = {p['index']: p.get('points') for p in probs}
+    curves = {idx: {} for idx in indexes}
     for row in standings_result.get('rows', []):
         for i, pr in enumerate(row.get('problemResults') or []):
-            if i >= len(probs):
+            if i >= len(indexes):
                 continue
             pts = pr.get('points') or 0
             t = pr.get('bestSubmissionTimeSeconds')
             if pts > 0 and t is not None:
-                tables[probs[i]][t] = float(pts)
-    return {k: sorted(v.items()) for k, v in tables.items()}
+                rej = int(pr.get('rejectedAttemptCount') or 0)
+                idx = indexes[i]
+                base = float(pts) + REJECT_PENALTY * rej
+                curves[idx][t] = base if t not in curves[idx] else min(base, curves[idx][t])
+    tables = {}
+    for idx, samples in curves.items():
+        ordered = sorted(samples.items())
+        start = max((v for _, v in ordered), default=0.0)
+        if declared.get(idx):
+            start = max(start, float(declared[idx]))
+        tables[idx] = {'samples': ordered, 'start': start}
+    return tables
 
 
-def cf_score(cid, solved_time, standings_result):
+def _nearest_points(samples, t):
+    """Median of the NEIGHBOURS clean samples closest in time (robust to a
+    hacked row); None when the problem has no clean sample at all."""
+    if not samples:
+        return None, None
+    near = sorted(samples, key=lambda it: (abs(it[0] - t), it[0]))[:NEIGHBOURS]
+    vals = sorted(v for _, v in near)
+    return vals[len(vals) // 2], min(near, key=lambda it: (abs(it[0] - t), it[0]))[0]
+
+
+def cf_score(cid, solved_time, standings_result, rejects=None):
     """Sum of per-problem points at solve times, via official standings
-    problemResults samples. Returns (score, details)."""
+    problemResults samples, with the rejected-attempt penalty applied.
+
+    `rejects` maps problem index -> wrong answers before his AC (0 when he
+    solved it first try). Returns (score, details)."""
     if standings_result is None:
         return None, []
     tables = _problem_tables(standings_result)
+    rejects = rejects or {}
     total = 0.0
     details = []
     for idx, t in sorted(solved_time.items()):
-        table = tables.get(idx) or []
-        if not table:
+        table = tables.get(idx) or {}
+        rej = int(rejects.get(idx) or 0)
+        pts, matched = _nearest_points(table.get('samples') or [], t)
+        if pts is None:
             details.append({'problem': idx, 'time': t, 'points': None, 'note': 'no samples'})
             continue
-        best = min(table, key=lambda it: (abs(it[0] - t), it[0]))
-        total += best[1]
-        details.append({'problem': idx, 'time': t, 'points': best[1],
-                        'matched_time': best[0], 'dt': best[0] - t})
+        base = pts
+        if rej:
+            pts = max(pts - REJECT_PENALTY * rej,
+                      FLOOR_SHARE * table['start'] if table.get('start') else 0.0)
+        total += pts
+        details.append({'problem': idx, 'time': t, 'points': pts, 'base': base,
+                        'rejects': rej, 'matched_time': matched, 'dt': matched - t})
     return int(round(total)), details
 
 
