@@ -1,3 +1,7 @@
-cache/*
-.venv/*
-out/*
+# local-only byproducts (never part of the repo)
+.venv/
+cache/
+out/
+__pycache__/
+*.pyc
+.DS_Store
